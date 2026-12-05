@@ -1,0 +1,31 @@
+# Visual Studio user and build files
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+[Bb]uild/
+[Oo]ut/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+config.local.json
+*.local.json
+
+# Editor and system files
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
