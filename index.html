@@ -78,7 +78,7 @@
         <span>运行模式</span>
         <select id="cfg-mode">
           <option value="auto">自动：优先后端代理，其次直连，最后演示</option>
-          <option value="proxy">后端代理 /api/chat（推荐）</option>
+          <option value="proxy">DeepSeek C 模块（推荐）</option>
           <option value="direct">浏览器直连 OpenAI 兼容接口</option>
           <option value="demo">本地演示（不联网）</option>
         </select>
@@ -92,7 +92,7 @@
         <input id="cfg-key" type="password" placeholder="sk-..." autocomplete="off">
       </label>
       <label class="field">
-        <span>模型名</span>
+        <span>模型名（直连模式）</span>
         <input id="cfg-model" type="text" placeholder="deepseek-chat / gpt-4o-mini" autocomplete="off">
       </label>
       <div class="settings-actions">
@@ -101,9 +101,8 @@
       </div>
       <p class="settings-note" id="settings-note"></p>
       <div class="settings-tip">
-        <strong>后端代理启动方式</strong>
-        <code>set OPENAI_API_KEY=sk-xxx &amp;&amp; node server.js</code>
-        <p>默认端口 3000，可用 OPENAI_BASE_URL、OPENAI_MODEL 指向其他兼容接口；同时启用本机工具桥接（/api/tools、/api/tool）。</p>
+        <strong>DeepSeek C 模块</strong>
+        <p>设置 Windows 环境变量 DEEPSEEK_API_KEY 后重启服务。编译和启动步骤见项目 README。</p>
       </div>
     </div>
   </aside>

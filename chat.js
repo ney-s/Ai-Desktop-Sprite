@@ -258,7 +258,7 @@
     els.cfgBase.value = cfg.baseUrl;
     els.cfgKey.value = cfg.apiKey;
     els.cfgModel.value = cfg.model;
-    els.settingsNote.textContent = '后端代理模式下密钥由 server.js 的环境变量提供，浏览器不接触 Key；直连模式会从浏览器直接请求接口，需要对方允许跨域。';
+    els.settingsNote.textContent = 'DeepSeek C 模块从 Windows 环境变量读取 Key。下方的接口设置只用于浏览器直连模式。';
     els.settings.hidden = false;
   }
 

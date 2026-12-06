@@ -11,6 +11,15 @@ extern "C" {
    On failure (0), *reply is NULL and error holds a diagnostic. */
 int deepseek_chat(const wchar_t *question, wchar_t **reply, wchar_t error[DS_ERROR_SIZE]);
 void deepseek_free_reply(wchar_t *reply);
+
+/* Blocking chat completion using a UTF-8 JSON body with stream:true.
+   The callbacks return 1 to continue or 0 to stop. Non-200 responses
+   are reported through on_status; their bodies are not delivered. */
+typedef int (*DeepSeekStatusSink)(unsigned long status, void *context);
+typedef int (*DeepSeekChunkSink)(const char *bytes, size_t length, void *context);
+int deepseek_stream_chat(const char *request_json,
+                         DeepSeekStatusSink on_status, DeepSeekChunkSink on_chunk,
+                         void *context, wchar_t error[DS_ERROR_SIZE]);
 #ifdef __cplusplus
 }
 #endif

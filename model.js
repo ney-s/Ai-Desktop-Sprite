@@ -126,13 +126,14 @@
       }
 
       if (health.configured && config.mode !== 'demo') {
-        return setRuntime('proxy', '后端代理', '模型：' + (health.model || '未知') +
+        return setRuntime('proxy', 'DeepSeek C 模块', '模型：' + (health.model || '未知') +
           (bridgeReady ? ' · 本机工具' : ''));
       }
 
       return setRuntime('demo', bridgeReady ? '本地演示 · 本机工具' : '本地演示',
         (bridgeReady ? '本机工具已接入 · ' : '') +
-        (health.configured ? '已选择演示回复' : '服务端未配置模型 Key，回复由本地规则生成'));
+        (config.mode === 'demo' ? '已选择演示回复'
+          : health.chatIssue || '后端模型不可用，回复由本地规则生成'));
     }
 
     clearBridge();
@@ -243,8 +244,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           messages: messages,
-          tools: currentTools(),
-          model: config.model || undefined
+          tools: currentTools()
         }),
         signal: controller.signal
       });

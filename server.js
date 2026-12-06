@@ -6,30 +6,26 @@
  *   node server.js
  *   GET  /            静态页面
  *   GET  /api/health  运行状态
- *   POST /api/chat    转发到 OpenAI 兼容接口，并以 SSE 流式返回
+ *   POST /api/chat    通过 C 模块请求 DeepSeek，并转发 SSE 回复
  *
  * 可用环境变量：
  *   PORT             端口，默认 3000
- *   OPENAI_BASE_URL  例如 https://api.openai.com/v1
- *   OPENAI_API_KEY   服务端密钥（浏览器不接触）
- *   OPENAI_MODEL     默认模型名
+ *   DEEPSEEK_API_KEY  C 模块读取的 DeepSeek 密钥
  *   SYSTEM_PROMPT    可选的附加系统提示词
  */
 
 const http = require('http');
-const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '127.0.0.1';
-const BASE_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
-const API_KEY = process.env.OPENAI_API_KEY || '';
-const MODEL = process.env.OPENAI_MODEL || 'gpt-4o-mini';
+const MODEL = 'deepseek-flash';
 const SYSTEM_PROMPT = process.env.SYSTEM_PROMPT || '';
 const ROOT = __dirname;
 const NATIVE_BIN = process.env.NATIVE_BIN || path.join(ROOT, 'native', 'spirit_day12.exe');
+const AI_BIN = path.join(ROOT, 'app', 'ai', 'deepseek_web.exe');
 const MAX_BODY = 2 * 1024 * 1024;
 
 const MIME = {
@@ -101,11 +97,15 @@ function readBody(req) {
 }
 
 function health(res) {
+  const chatBuilt = fs.existsSync(AI_BIN);
+  const hasKey = Boolean(process.env.DEEPSEEK_API_KEY);
   sendJson(res, 200, {
     ok: true,
-    configured: Boolean(API_KEY),
+    configured: chatBuilt && hasKey,
     model: MODEL,
-    baseUrl: BASE_URL,
+    baseUrl: 'https://api.deepseek.com',
+    chatIssue: !chatBuilt ? 'DeepSeek C 模块未编译，请运行 app/ai/build_web.bat。'
+      : !hasKey ? '服务端未设置 DEEPSEEK_API_KEY。' : '',
     native: fs.existsSync(NATIVE_BIN)
   });
 }
@@ -208,6 +208,78 @@ async function tool(req, res) {
   }
 }
 
+function streamDeepSeek(res, body) {
+  const child = spawn(AI_BIN, [], { windowsHide: true });
+  let prefix = Buffer.alloc(0);
+  let stderr = '';
+
+  function fail(status, message) {
+    if (res.destroyed || res.writableEnded) return;
+    if (res.headersSent) res.destroy();
+    else sendJson(res, status, { error: message });
+  }
+
+  const timer = setTimeout(() => {
+    child.kill();
+    fail(504, 'DeepSeek C 模块请求超时。');
+  }, 90000);
+  res.once('close', () => {
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  });
+  child.once('error', () => {
+    clearTimeout(timer);
+    fail(502, '无法启动 DeepSeek C 模块，请重新编译。');
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    if (stderr.length < 512) stderr += chunk.slice(0, 512 - stderr.length);
+  });
+  child.stdin.on('error', () => {
+    // An early exit closes stdin. The close event reports the child diagnostic.
+  });
+  child.stdout.once('error', () => fail(502, '无法读取 DeepSeek C 模块的回复。'));
+  child.once('close', (code) => {
+    clearTimeout(timer);
+    if (res.destroyed || res.writableEnded) return;
+    if (code !== 0 || !res.headersSent) {
+      fail(502, stderr.trim() || 'DeepSeek C 模块未返回完整响应。');
+      return;
+    }
+    res.end();
+  });
+
+  function readStatus(chunk) {
+    prefix = Buffer.concat([prefix, chunk]);
+    const newline = prefix.indexOf(10);
+    if (newline < 0 && prefix.length <= 3) return;
+    child.stdout.removeListener('data', readStatus);
+
+    const statusText = newline === 3 ? prefix.toString('ascii', 0, 3) : '';
+    const status = /^[0-9]{3}$/.test(statusText) ? Number(statusText) : 0;
+    if (status !== 200) {
+      if (status >= 400 && status <= 599) {
+        fail(status, 'DeepSeek 请求失败，请检查密钥、账户额度或稍后重试。');
+      } else {
+        fail(502, 'DeepSeek C 模块返回了异常状态。');
+      }
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Accel-Buffering': 'no'
+    });
+    const remaining = prefix.subarray(newline + 1);
+    if (remaining.length) res.write(remaining);
+    prefix = null;
+    child.stdout.pipe(res, { end: false });
+  }
+  child.stdout.on('data', readStatus);
+  child.stdin.end(body, 'utf8');
+}
+
 async function chat(req, res) {
   let payload;
   try {
@@ -217,11 +289,16 @@ async function chat(req, res) {
     return;
   }
 
-  if (!API_KEY) {
-    sendJson(res, 503, { error: '服务端未配置 OPENAI_API_KEY' });
+  if (!process.env.DEEPSEEK_API_KEY) {
+    sendJson(res, 503, { error: '服务端未配置 DEEPSEEK_API_KEY' });
     return;
   }
-  if (!Array.isArray(payload.messages) || payload.messages.length === 0) {
+  if (!fs.existsSync(AI_BIN)) {
+    sendJson(res, 503, { error: '请先运行 app/ai/build_web.bat 编译 DeepSeek C 模块' });
+    return;
+  }
+  if (!payload || !Array.isArray(payload.messages) || payload.messages.length === 0 ||
+      !payload.messages.every((message) => message && typeof message.role === 'string')) {
     sendJson(res, 400, { error: 'messages 不能为空' });
     return;
   }
@@ -233,50 +310,14 @@ async function chat(req, res) {
 
   const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
   const upstreamBody = JSON.stringify({
-    model: payload.model || MODEL,
+    model: MODEL,
     messages,
     tools: hasTools ? payload.tools : undefined,
     tool_choice: hasTools ? 'auto' : undefined,
-    temperature: typeof payload.temperature === 'number' ? payload.temperature : 0.7,
+    thinking: { type: 'disabled' },
     stream: true
   });
-
-  const target = new URL(BASE_URL + '/chat/completions');
-  const transport = target.protocol === 'http:' ? http : https;
-
-  const upstream = transport.request({
-    protocol: target.protocol,
-    hostname: target.hostname,
-    port: target.port || undefined,
-    path: target.pathname + target.search,
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-      Authorization: 'Bearer ' + API_KEY,
-      'Content-Length': Buffer.byteLength(upstreamBody)
-    }
-  }, (upRes) => {
-    res.writeHead(upRes.statusCode || 502, {
-      'Content-Type': upRes.headers['content-type'] || 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-store',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    });
-    upRes.pipe(res);
-    upRes.on('error', () => res.end());
-  });
-
-  upstream.on('error', (err) => {
-    if (!res.headersSent) sendJson(res, 502, { error: '上游请求失败：' + err.message });
-    else res.end();
-  });
-
-  res.on('close', () => {
-    if (!res.writableEnded) upstream.destroy();
-  });
-
-  upstream.end(upstreamBody);
+  if (!res.destroyed) streamDeepSeek(res, upstreamBody);
 }
 
 const server = http.createServer((req, res) => {
@@ -322,10 +363,6 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, HOST, () => {
   console.log('对话演示已启动: http://' + HOST + ':' + PORT);
   console.log('native 桥接: ' + NATIVE_BIN + (fs.existsSync(NATIVE_BIN) ? '（可用）' : '（未找到）'));
-  if (API_KEY) {
-    console.log('模型: ' + MODEL + ' · 上游: ' + BASE_URL);
-  } else {
-    console.log('未设置 OPENAI_API_KEY，页面会回退到本地演示模式。');
-    console.log('示例：OPENAI_API_KEY=sk-xxx OPENAI_BASE_URL=https://api.deepseek.com/v1 OPENAI_MODEL=deepseek-chat node server.js');
-  }
+  console.log('DeepSeek C 模块: ' + MODEL + (fs.existsSync(AI_BIN) ? '（已编译）' : '（请先运行 app/ai/build_web.bat）'));
+  if (!process.env.DEEPSEEK_API_KEY) console.log('未设置 DEEPSEEK_API_KEY，后端模式不可用。');
 });
