@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>对话 · 流式输出与上下文管理</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">AI</div>
+        <div class="brand-text">
+          <h1>对话演示</h1>
+          <p>流式输出 · 上下文管理 · 工具调用</p>
+        </div>
+      </div>
+      <div class="controls">
+        <div class="stat-block" title="当前保留的对话轮次 / 上限 10 轮">
+          <span class="stat-label">对话轮次</span>
+          <span class="stat-value" id="stat-rounds">0 / 10</span>
+        </div>
+        <div class="stat-block" title="对即将发送的消息数组做 token 估算">
+          <span class="stat-label">上下文 token</span>
+          <span class="stat-value" id="stat-tokens">0</span>
+        </div>
+        <span class="badge" id="stat-compress" hidden></span>
+        <span class="mode-badge" id="mode-badge" data-mode="demo">本地演示</span>
+        <button class="ghost-btn" id="btn-settings" type="button">模型设置</button>
+        <button class="ghost-btn" id="btn-inspect" type="button">上下文 JSON</button>
+        <button class="danger-btn" id="btn-clear" type="button">清空上下文</button>
+      </div>
+    </header>
+
+    <div class="meter" aria-hidden="true">
+      <span class="meter-fill" id="token-fill"></span>
+    </div>
+
+    <main class="messages" id="messages" aria-live="polite"></main>
+
+    <footer class="composer">
+      <div class="composer-inner">
+        <textarea id="input" rows="1" maxlength="4000"
+          placeholder="输入消息，Enter 发送，Shift+Enter 换行…"></textarea>
+        <button class="send-btn" id="btn-send" type="button">发送</button>
+      </div>
+      <div class="composer-meta">
+        <span>UTF-8 编码 · 保留最近 10 轮 · 超出丢弃最早两条 · 超阈值自动摘要</span>
+        <span class="gen-status" id="gen-status" hidden><i></i>正在生成</span>
+        <span id="byte-count">0 B</span>
+      </div>
+    </footer>
+  </div>
+
+  <aside class="inspector" id="inspector" hidden aria-label="上下文 JSON">
+    <div class="inspector-head">
+      <div>
+        <h2>发送给模型的消息数组</h2>
+        <p id="inspect-meta">角色：system / user / assistant / tool</p>
+      </div>
+      <button class="ghost-btn" id="btn-inspector-close" type="button">关闭</button>
+    </div>
+    <pre class="inspect-json" id="inspect-json"></pre>
+  </aside>
+
+  <aside class="inspector settings" id="settings" hidden aria-label="模型设置">
+    <div class="inspector-head">
+      <div>
+        <h2>模型设置</h2>
+        <p>接入真实模型，或继续使用本地演示</p>
+      </div>
+      <button class="ghost-btn" id="btn-settings-close" type="button">关闭</button>
+    </div>
+    <div class="settings-body">
+      <label class="field">
+        <span>运行模式</span>
+        <select id="cfg-mode">
+          <option value="auto">自动：优先后端代理，其次直连，最后演示</option>
+          <option value="proxy">后端代理 /api/chat（推荐）</option>
+          <option value="direct">浏览器直连 OpenAI 兼容接口</option>
+          <option value="demo">本地演示（不联网）</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Base URL（直连模式）</span>
+        <input id="cfg-base" type="text" placeholder="https://api.deepseek.com/v1" autocomplete="off">
+      </label>
+      <label class="field">
+        <span>API Key（直连模式，仅保存在本机）</span>
+        <input id="cfg-key" type="password" placeholder="sk-..." autocomplete="off">
+      </label>
+      <label class="field">
+        <span>模型名</span>
+        <input id="cfg-model" type="text" placeholder="deepseek-chat / gpt-4o-mini" autocomplete="off">
+      </label>
+      <div class="settings-actions">
+        <button class="send-btn" id="btn-settings-save" type="button">保存并应用</button>
+        <button class="ghost-btn" id="btn-settings-demo" type="button">切回本地演示</button>
+      </div>
+      <p class="settings-note" id="settings-note"></p>
+      <div class="settings-tip">
+        <strong>后端代理启动方式</strong>
+        <code>set OPENAI_API_KEY=sk-xxx &amp;&amp; node server.js</code>
+        <p>默认端口 3000，可用 OPENAI_BASE_URL、OPENAI_MODEL 指向其他兼容接口；同时启用本机工具桥接（/api/tools、/api/tool）。</p>
+      </div>
+    </div>
+  </aside>
+
+  <script src="context.js"></script>
+  <script src="model.js"></script>
+  <script src="chat.js"></script>
+</body>
+</html>
