@@ -30,3 +30,8 @@ config.local.json
 .vscode/
 Thumbs.db
 .DS_Store
+desktop.ini
+*.log
+*.ipch
+*.tlog
+*.lastbuildstate

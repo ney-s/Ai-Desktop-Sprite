@@ -1,0 +1,483 @@
+/* 程序入口、消息循环、输入法和状态管理均按 C11 编译。 */
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <imm.h>
+#include <stdlib.h>
+#include <wchar.h>
+#include <wctype.h>
+#include "chat.h"
+#include "view.h"
+#include "engine.h"
+#include "core/security.h"
+
+#define CHAT_CLASS L"AISprite.Chat.v1"
+#define PET_CLASS L"AISprite.Pet.v1"
+static HWND chat, pet, edit;
+static HFONT input_font;
+static View view;
+static History history;
+static BOOL composing;
+static ULONGLONG hint_until;
+static wchar_t pending[2049];
+
+static void refresh(void)
+{
+    view.rounds=history.count;
+    InvalidateRect(chat,NULL,FALSE);
+}
+
+static void add(int kind, const wchar_t *text)
+{
+    if (view.count==MAX_DISPLAY) {
+        free(view.items[0].text);
+        memmove(view.items, view.items+1, (--view.count)*sizeof(Bubble));
+    }
+    Bubble *b=&view.items[view.count++];
+    b->kind=kind;
+    b->text=_wcsdup(text);
+    b->height=0;
+    view.scroll=0;
+}
+
+static void reset_view(void)
+{
+    for (int i=0;i<view.count;++i) free(view.items[i].text);
+    view.count=0;
+    Chat_Clear(&history);
+    add(BOT,view.has_key ?
+        L"你好，我是小蓝！\n想聊点什么？也可以试试左边的本机工具。" :
+        L"你好，我是小蓝！现在可以使用左边的本机工具。\n要和我聊天，请设置环境变量 DEEPSEEK_API_KEY，然后重新启动。");
+    refresh();
+}
+
+static void to_pet(void)
+{
+    hint_until=GetTickCount64()+5500;
+    ShowWindow(chat,SW_HIDE);
+    ShowWindow(pet,SW_SHOWNOACTIVATE);
+    InvalidateRect(pet,NULL,FALSE);
+}
+
+static void to_chat(void)
+{
+    ShowWindow(pet,SW_HIDE);
+    ShowWindow(chat,SW_RESTORE);
+    SetForegroundWindow(chat);
+    SetFocus(edit);
+    refresh();
+}
+
+static void copy_reply(void)
+{
+    if (!view.count || view.busy) return;
+    const wchar_t *s=view.items[view.count-1].text;
+    if (!s || !OpenClipboard(chat)) return;
+    SIZE_T n=(wcslen(s)+1)*sizeof(wchar_t);
+    HGLOBAL block=GlobalAlloc(GMEM_MOVEABLE,n);
+    void *dst=block ? GlobalLock(block) : NULL;
+    if (dst) {
+        memcpy(dst,s,n);
+        GlobalUnlock(block);
+        if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,block)) block=NULL;
+    }
+    if (block) GlobalFree(block);
+    CloseClipboard();
+}
+
+static void send_text(const wchar_t *shortcut)
+{
+    if (view.busy || composing) return;
+    wchar_t raw[2049];
+    if (shortcut) wcscpy_s(raw,_countof(raw),shortcut);
+    else GetWindowTextW(edit,raw,_countof(raw));
+    wchar_t *p=raw;
+    while (iswspace(*p)) ++p;
+    size_t n=wcslen(p);
+    while (n && iswspace(p[n-1])) p[--n]=0;
+    if (!n) { SetFocus(edit); return; }
+    if (!shortcut) SetWindowTextW(edit,L"");
+    add(USER_MSG,p);
+    view.busy=TRUE;
+    refresh();
+    wchar_t *local=Engine_Local(p);
+    if (local) {
+        add(LOCAL_MSG,local);
+        free(local);
+    } else if (!view.has_key) {
+        add(ERROR_MSG,L"还未连接 DeepSeek。设置 DEEPSEEK_API_KEY 后重启，或输入 /帮助 使用本机功能。");
+    } else {
+        wcscpy_s(pending,_countof(pending),p);
+        if (Chat_Start(chat,&history,p,view.web_search)) {
+            add(BOT,L"");
+            refresh();
+            return;
+        }
+        add(ERROR_MSG,L"创建聊天请求失败，请再试一次。");
+    }
+    view.busy=FALSE;
+    refresh();
+}
+
+static void handle_button(int button)
+{
+    if (button==BTN_PET) { to_pet(); return; }
+    if (view.busy) return;
+    switch (button) {
+    case BTN_STUDY:
+    case BTN_PLAN:
+        if (view.count==1 && view.has_key && !GetWindowTextLengthW(edit)) {
+            SetWindowTextW(edit,button==BTN_STUDY ? L"用例子讲解 C 语言指针" : L"帮我安排今天的学习计划");
+            SendMessageW(edit,EM_SETSEL,(WPARAM)-1,-1);
+        }
+        break;
+    case BTN_TIME: send_text(L"当前时间"); break;
+    case BTN_CALC: send_text(L"打开计算器"); break;
+    case BTN_NOTE: send_text(L"打开记事本"); break;
+    case BTN_HELP: send_text(L"/帮助"); break;
+    case BTN_SEND: send_text(NULL); break;
+    case BTN_COPY: copy_reply(); break;
+    case BTN_SEARCH:
+        if (view.has_key) {
+            view.web_search = !view.web_search;
+            refresh();
+        }
+        break;
+    case BTN_NEW:
+        if (view.count<=1 || MessageBoxW(chat,L"清空本次对话和模型记忆？",L"开始新对话",
+                MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES) reset_view();
+        break;
+    }
+    if (GetForegroundWindow()==chat) SetFocus(edit);
+}
+
+static void scroll_by(int delta)
+{
+    view.scroll=max(0,view.scroll+delta);
+    refresh();
+}
+
+static LRESULT CALLBACK edit_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data)
+{
+    (void)id; (void)data;
+    if (msg==WM_IME_STARTCOMPOSITION) composing=TRUE;
+    if (msg==WM_IME_ENDCOMPOSITION || msg==WM_KILLFOCUS) composing=FALSE;
+    if (msg==WM_SETFOCUS || msg==WM_KILLFOCUS) { view.focused=(msg==WM_SETFOCUS); refresh(); }
+    if (msg==WM_MOUSEWHEEL && (int)SendMessageW(hwnd,EM_GETLINECOUNT,0,0)<=2) {
+        scroll_by(GET_WHEEL_DELTA_WPARAM(w)*3/4);
+        return 0;
+    }
+    return DefSubclassProc(hwnd,msg,w,l);
+}
+
+static void append_reply(Bubble *b, const wchar_t *part)
+{
+    size_t old=b->text ? wcslen(b->text) : 0, size=old+wcslen(part)+1;
+    wchar_t *grown=realloc(b->text,size*sizeof(wchar_t));
+    if (grown) {
+        b->text=grown;
+        wcscpy_s(grown+old,size-old,part);
+        b->height=0;
+    }
+}
+
+static void append_search_sources(Bubble *bubble, const ChatResult *result)
+{
+    if (!result->source_count) {
+        append_reply(bubble,L"\n\n这次回复没有附带可核对的网页来源。");
+        return;
+    }
+    append_reply(bubble,L"\n\n网页来源（可用「复制最近回复」复制网址）");
+    for (int i = 0; i < result->source_count; ++i) {
+        const SearchSource *source = &result->sources[i];
+        wchar_t entry[SEARCH_TITLE_SIZE + SEARCH_URL_SIZE + 16];
+        swprintf_s(entry,_countof(entry),L"\n%d. %ls\n%ls",i + 1,
+            *source->title ? source->title : L"网页来源",source->url);
+        append_reply(bubble,entry);
+    }
+}
+
+static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
+{
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc=BeginPaint(hwnd,&ps);
+        View_Chat(dc,&view);
+        EndPaint(hwnd,&ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)w,RGB(28,45,76));
+        SetBkColor((HDC)w,RGB(255,255,255));
+        return (LRESULT)GetStockObject(WHITE_BRUSH);
+    case WM_MOUSEWHEEL:
+        scroll_by(GET_WHEEL_DELTA_WPARAM(w)*3/4);
+        return 0;
+    case WM_LBUTTONUP:
+        handle_button(View_Hit(GET_X_LPARAM(l),GET_Y_LPARAM(l)));
+        return 0;
+    case WM_MOUSEMOVE: {
+        int hit=View_Hit(GET_X_LPARAM(l),GET_Y_LPARAM(l));
+        if (hit>=BTN_STUDY && (view.count!=1 || !view.has_key)) hit=BTN_NONE;
+        if (hit!=view.hover) {
+            TRACKMOUSEEVENT event={sizeof(event),TME_LEAVE,hwnd,0};
+            TrackMouseEvent(&event);
+            view.hover=hit;
+            refresh();
+        }
+        if (hit) SetCursor(LoadCursorW(NULL,IDC_HAND));
+        return 0;
+    }
+    case WM_MOUSELEAVE: view.hover=0; refresh(); return 0;
+    case WM_SETFOCUS: if (edit) SetFocus(edit); return 0;
+    case WM_TIMER:
+        if (IsWindowVisible(pet)) InvalidateRect(pet,NULL,FALSE);
+        else if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+            RECT avatar={0,65,218,285};
+            InvalidateRect(hwnd,&avatar,FALSE);
+        }
+        return 0;
+    case CHAT_PART:
+        if (view.busy && view.count && l) {
+            append_reply(&view.items[view.count-1],(const wchar_t *)l);
+            refresh();
+        }
+        return 0;
+    case CHAT_TOOL: {
+        const ToolCall *call=(const ToolCall *)l;
+        if (!view.busy || !call) return 0;
+        if (strcmp(call->name,"open_app")==0 && !IsWindowVisible(hwnd)) to_chat();
+        char *out=Engine_ModelCall(call->name,call->arguments);
+        cJSON *result=out ? cJSON_Parse(out) : NULL;
+        const char *line=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result,"result"));
+        wchar_t *shown=line ? decode_utf8(line) : NULL;
+        if (shown) {
+            Bubble *b=&view.items[view.count-1];
+            if (b->text && !*b->text) { free(b->text); --view.count; }
+            add(LOCAL_MSG,shown);
+            add(BOT,L"");
+            free(shown);
+            refresh();
+        }
+        cJSON_Delete(result);
+        return (LRESULT)out;
+    }
+    case CHAT_DONE:
+        if (view.count && view.busy) {
+            Bubble *last=&view.items[view.count-1];
+            const ChatResult *result = (const ChatResult *)l;
+            if (w && last->text && *last->text) {
+                Chat_Remember(&history,pending,last->text);
+                if (result && result->web_search) append_search_sources(last,result);
+            } else {
+                if (last->text && *last->text) append_reply(last,L"\n\n");
+                last->kind=ERROR_MSG;
+                append_reply(last,result && *result->error ? result->error : L"未收到回复。");
+            }
+            SecureZeroMemory(pending,sizeof(pending));
+            view.busy=FALSE;
+            refresh();
+        }
+        return 0;
+    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd,msg,w,l);
+}
+
+static void reset_pet(HWND hwnd)
+{
+    RECT work;
+    SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    SetWindowPos(hwnd,HWND_TOPMOST,work.right-PET_W-35,work.bottom-PET_H-36,
+        PET_W,PET_H,SWP_NOACTIVATE);
+}
+
+static LRESULT CALLBACK pet_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l)
+{
+    static POINT grab;
+    static BOOL dragging;
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc=BeginPaint(hwnd,&ps);
+        View_Pet(dc,GetTickCount64()<hint_until,view.busy);
+        EndPaint(hwnd,&ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        grab.x=GET_X_LPARAM(l); grab.y=GET_Y_LPARAM(l);
+        SetCapture(hwnd);
+        dragging=FALSE;
+        return 0;
+    case WM_MOUSEMOVE:
+        if (GetCapture()==hwnd && (w & MK_LBUTTON)) {
+            POINT pt;
+            GetCursorPos(&pt);
+            if (abs(GET_X_LPARAM(l)-grab.x)>4 || abs(GET_Y_LPARAM(l)-grab.y)>4) dragging=TRUE;
+            if (dragging) {
+                RECT work;
+                MONITORINFO m={0}; m.cbSize=sizeof(m);
+                GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&m);
+                work=m.rcWork;
+                int x=max(work.left-50,min(pt.x-grab.x,work.right-PET_W+50));
+                int y=max(work.top-45,min(pt.y-grab.y,work.bottom-PET_H+10));
+                SetWindowPos(hwnd,HWND_TOPMOST,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE);
+            }
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (GetCapture()==hwnd) {
+            ReleaseCapture();
+            if (!dragging) to_chat();
+        }
+        return 0;
+    case WM_RBUTTONUP: {
+        POINT pt;
+        GetCursorPos(&pt);
+        HMENU menu=CreatePopupMenu();
+        AppendMenuW(menu,MF_STRING,1,L"和小蓝聊天");
+        AppendMenuW(menu,MF_STRING,2,L"回到右下角");
+        AppendMenuW(menu,MF_STRING,3,L"退出精灵");
+        SetForegroundWindow(hwnd);
+        int action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,NULL);
+        DestroyMenu(menu);
+        if (action==1) to_chat();
+        if (action==2) reset_pet(hwnd);
+        if (action==3) PostMessageW(chat,WM_CLOSE,0,0);
+        return 0;
+    }
+    case WM_CLOSE: PostMessageW(chat,WM_CLOSE,0,0); return 0;
+    }
+    return DefWindowProcW(hwnd,msg,w,l);
+}
+
+static BOOL create_windows(HINSTANCE instance, BOOL test_mode)
+{
+    const wchar_t *chat_class = test_mode ? L"AISprite.Test.Chat" : CHAT_CLASS;
+    const wchar_t *pet_class = test_mode ? L"AISprite.Test.Pet" : PET_CLASS;
+    WNDCLASSW wc={0};
+    wc.hInstance=instance;
+    wc.hCursor=LoadCursorW(NULL,IDC_ARROW);
+    wc.hIcon=LoadIconW(NULL,IDI_APPLICATION);
+    wc.lpszClassName=chat_class;
+    wc.lpfnWndProc=chat_proc;
+    if (!RegisterClassW(&wc)) return FALSE;
+    wc.lpszClassName=pet_class;
+    wc.lpfnWndProc=pet_proc;
+    if (!RegisterClassW(&wc)) return FALSE;
+
+    DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN;
+    RECT r={0,0,VIEW_W,VIEW_H}, work;
+    AdjustWindowRect(&r,style,FALSE);
+    int width=r.right-r.left, height=r.bottom-r.top;
+    SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    chat=CreateWindowW(chat_class,L"AI 桌面精灵 · 小蓝",style,
+        max(work.left,(work.left+work.right-width)/2),max(work.top,(work.top+work.bottom-height)/2),
+        width,height,NULL,NULL,instance,NULL);
+    if (!chat) return FALSE;
+    pet=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_TOPMOST,pet_class,
+        L"小蓝 · 桌宠",WS_POPUP,0,0,PET_W,PET_H,NULL,NULL,instance,NULL);
+    if (!pet || !SetLayeredWindowAttributes(pet,PET_KEY,0,LWA_COLORKEY)) return FALSE;
+    reset_pet(pet);
+    edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_MULTILINE|
+        ES_AUTOVSCROLL|ES_WANTRETURN,264,511,525,53,chat,(HMENU)100,instance,NULL);
+    if (!edit || !SetWindowSubclass(edit,edit_proc,1,0)) return FALSE;
+    input_font=CreateFontW(-18,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
+    SendMessageW(edit,WM_SETFONT,(WPARAM)input_font,TRUE);
+    SendMessageW(edit,EM_SETLIMITTEXT,2048,0);
+    Sec_SetOwner(chat);
+    SetTimer(chat,1,110,NULL);
+    return TRUE;
+}
+
+/* 冒烟测试与正常输入使用同一套窗口消息和网络接口。 */
+static int check_ui(BOOL online, BOOL search)
+{
+    UpdateWindow(chat);
+    if (!IsWindowVisible(chat) || !IsWindowVisible(edit)) return 11;
+    if (online && !view.has_key) return 12;
+    if (search) {
+        SendMessageW(chat,WM_LBUTTONUP,0,MAKELPARAM(583,35));
+        if (!view.web_search) return 20;
+    }
+    const wchar_t *prompt = search ?
+        L"请联网查微软官方文档，MSVC 的 /utf-8 选项有什么作用？用一句话回答，并引用该选项的微软官方页面。" :
+        online ? L"请只回复四个汉字：连接成功" : L"现在几点了？";
+    SetWindowTextW(edit,prompt);
+    SendMessageW(chat,WM_LBUTTONUP,0,MAKELPARAM(835,534));
+    ULONGLONG limit=GetTickCount64()+45000;
+    while (view.busy && GetTickCount64()<limit) {
+        MSG m;
+        while (PeekMessageW(&m,NULL,0,0,PM_REMOVE)) {
+            if (m.message==WM_QUIT) return 13;
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        Sleep(10);
+    }
+    if (view.busy) return 14;
+    UpdateWindow(chat);
+    if (GetWindowTextLengthW(edit) || view.count<3) return 15;
+    Bubble *last=&view.items[view.count-1];
+    if (online && (!history.count || !last->text || last->kind!=BOT || !*last->text)) return 16;
+    if (!online && (last->kind!=LOCAL_MSG || !wcsstr(last->text,L"当前时间"))) return 17;
+    if (search && !wcsstr(last->text,L"https://learn.microsoft.com/")) return 21;
+    SendMessageW(chat,WM_LBUTTONUP,0,MAKELPARAM(712,35));
+    UpdateWindow(pet);
+    if (!IsWindowVisible(pet) || IsWindowVisible(chat)) return 18;
+    SendMessageW(pet,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(100,100));
+    SendMessageW(pet,WM_LBUTTONUP,0,MAKELPARAM(100,100));
+    if (!IsWindowVisible(chat) || IsWindowVisible(pet)) return 19;
+    return 0;
+}
+
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE prev,PWSTR args,int show)
+{
+    (void)prev; (void)show;
+    Action_InitDefaults();
+    if (!wcscmp(args,L"--self-test")) return RunChecks();
+    if (GetSystemMetrics(SM_CYSCREEN)<720 || GetSystemMetrics(SM_CXSCREEN)<960) SetProcessDPIAware();
+    BOOL search_test = !wcscmp(args,L"--search-test");
+    BOOL online_test = search_test || !wcscmp(args,L"--online-test");
+    BOOL test_mode = online_test || !wcscmp(args,L"--ui-test");
+    HWND existing = test_mode ? NULL : FindWindowW(CHAT_CLASS,NULL);
+    if (existing) {
+        ShowWindow(FindWindowW(PET_CLASS,NULL),SW_HIDE);
+        ShowWindow(existing,SW_RESTORE);
+        SetForegroundWindow(existing);
+        return 0;
+    }
+    INITCOMMONCONTROLSEX cc={sizeof(cc),ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&cc);
+    if (!create_windows(instance,test_mode)) {
+        MessageBoxW(NULL,L"创建窗口失败，请检查系统图形环境。",L"AI 桌面精灵",MB_ICONERROR);
+        return 1;
+    }
+    DWORD n=GetEnvironmentVariableW(L"DEEPSEEK_API_KEY",NULL,0);
+    view.has_key=n>1 && n<=512;
+    reset_view();
+    to_chat();
+    if (test_mode) return check_ui(online_test,search_test);
+    MSG msg;
+    while (GetMessageW(&msg,NULL,0,0)>0) {
+        if (msg.hwnd==edit && msg.message==WM_KEYDOWN && !composing) {
+            if (msg.wParam==VK_RETURN && !(GetKeyState(VK_SHIFT)&0x8000)) {
+                if (!(msg.lParam & (1L<<30))) send_text(NULL);
+                continue;
+            }
+            if (msg.wParam==VK_ESCAPE) { to_pet(); continue; }
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    DestroyWindow(pet);
+    DeleteObject(input_font);
+    Chat_Clear(&history);
+    for (int i=0;i<view.count;++i) free(view.items[i].text);
+    return 0;
+}

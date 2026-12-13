@@ -9,7 +9,7 @@
 #include <windows.h>
 
 #include "actions/input.h"
-#include "third_party/cJSON.h"
+#include "cJSON.h"
 
 #define WINDOW_QUERY_CAP 256
 #define MAX_TYPE_CHARS 2000
@@ -65,7 +65,9 @@ static BOOL CALLBACK FindWindowProc(HWND hwnd, LPARAM lparam)
     FindWindowCtx *ctx = (FindWindowCtx *)lparam;
     wchar_t title[512];
 
-    if (!IsWindowVisible(hwnd)) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == GetCurrentProcessId() || !IsWindowVisible(hwnd)) {
         return TRUE;
     }
     if (GetWindowTextW(hwnd, title, (int)(sizeof(title) / sizeof(title[0]))) <= 0) {
@@ -320,11 +322,25 @@ int Act_TypeText(const cJSON *args, char **out_msg)
         return -1;
     }
 
-    /* 文档 5.6：逐字符发送 KEYEVENTF_UNICODE，支持中文 */
+    const char *title = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "title"));
+    HWND target = Input_FindWindowUtf8(title);
+    if (!target || wcspbrk(wide, L"\r\n\t")) {
+        free(wide);
+        *out_msg = MakeResult(FALSE, "未找到目标窗口，或文本包含换行或制表符。");
+        return -1;
+    }
+    ForceForeground(target);
+    Sleep(120);
+    /* 逐字符发送，焦点变化则停止。 */
     for (p = wide; *p; ++p) {
         INPUT inputs[2];
 
         ZeroMemory(inputs, sizeof(inputs));
+        if (GetForegroundWindow() != target) {
+            free(wide);
+            *out_msg = MakeResult(FALSE, "目标窗口未获得焦点或已切换，输入已停止。");
+            return -1;
+        }
         inputs[0].type = INPUT_KEYBOARD;
         inputs[0].ki.wScan = (WORD)(*p);
         inputs[0].ki.dwFlags = KEYEVENTF_UNICODE;
@@ -362,8 +378,8 @@ static const char kSchemaMouseClick[] =
     "\"required\":[\"x\",\"y\"]}";
 
 static const char kSchemaTypeText[] =
-    "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},"
-    "\"required\":[\"text\"]}";
+    "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},"
+    "\"required\":[\"title\",\"text\"]}";
 
 /* order：窗口激活先于键盘输入（文档 4.3） */
 static const ActionDef kActions[] = {

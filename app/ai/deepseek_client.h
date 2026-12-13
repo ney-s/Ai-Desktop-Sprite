@@ -6,6 +6,10 @@ extern "C" {
 #endif
 #define DS_ERROR_SIZE 256
 
+/* UTF-8 与 Windows UTF-16 互转，调用者 free 结果。 */
+char *encode_utf8(const wchar_t *s);
+wchar_t *decode_utf8(const char *s);
+
 /* Blocking, single-turn call. Use one worker at a time.
    On success (1), *reply owns a wide string; release with deepseek_free_reply.
    On failure (0), *reply is NULL and error holds a diagnostic. */

@@ -8,7 +8,7 @@
 #include <wchar.h>
 #pragma comment(lib, "winhttp.lib")
 
-static char *encode_utf8(const wchar_t *s)
+char *encode_utf8(const wchar_t *s)
 {
     int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s, -1, NULL, 0, NULL, NULL);
     char *p = size ? malloc((size_t)size) : NULL;
@@ -19,7 +19,7 @@ static char *encode_utf8(const wchar_t *s)
     return p;
 }
 
-static wchar_t *decode_utf8(const char *s)
+wchar_t *decode_utf8(const char *s)
 {
     int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
     wchar_t *p = size ? calloc((size_t)size, sizeof(*p)) : NULL;
@@ -63,7 +63,7 @@ static char *read_body(HINTERNET request, wchar_t *error)
     for (;;) {
         DWORD count;
         if (!WinHttpReadData(request, chunk, sizeof(chunk), &count)) {
-            swprintf_s(error, DS_ERROR_SIZE, L"Read response failed (Windows %lu).", GetLastError());
+            swprintf_s(error, DS_ERROR_SIZE, L"读取回复失败（Windows %lu）。", GetLastError());
             break;
         }
         if (!count) {
@@ -106,7 +106,7 @@ static int request_completion(const char *body, ResponseReader consume,
     error[0] = L'\0';
     DWORD n = GetEnvironmentVariableW(L"DEEPSEEK_API_KEY", key, _countof(key));
     if (!n || n >= _countof(key) || wcspbrk(key, L"\r\n")) {
-        wcscpy_s(error, DS_ERROR_SIZE, L"Check DEEPSEEK_API_KEY and restart the application.");
+        wcscpy_s(error, DS_ERROR_SIZE, L"请检查 DEEPSEEK_API_KEY 并重启程序。");
         goto done;
     }
     swprintf_s(headers, _countof(headers),
@@ -132,7 +132,7 @@ static int request_completion(const char *body, ResponseReader consume,
     result = consume(request, status, context, error);
     goto done;
 net_error:
-    swprintf_s(error, DS_ERROR_SIZE, L"HTTPS request failed (Windows %lu).", GetLastError());
+    swprintf_s(error, DS_ERROR_SIZE, L"HTTPS 请求失败（Windows %lu），请检查网络后重试。", GetLastError());
 done:
     if (request) WinHttpCloseHandle(request);
     if (host) WinHttpCloseHandle(host);
@@ -199,7 +199,7 @@ static int read_stream(HINTERNET request, DWORD status, void *context, wchar_t *
     if (status != 200) return 1;
     for (;;) {
         if (!WinHttpReadData(request, chunk, sizeof(chunk), &count)) {
-            swprintf_s(error, DS_ERROR_SIZE, L"Read response failed (Windows %lu).", GetLastError());
+            swprintf_s(error, DS_ERROR_SIZE, L"读取回复失败（Windows %lu）。", GetLastError());
             return 0;
         }
         if (!count) return 1;

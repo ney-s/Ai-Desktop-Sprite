@@ -1,143 +1,145 @@
-#ifndef _CRT_SECURE_NO_WARNINGS
-#define _CRT_SECURE_NO_WARNINGS
-#endif
-
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#include "actions/registry.h"
+#include <stdio.h>
+#include <wchar.h>
 #include "engine.h"
-#include "third_party/cJSON.h"
+#include "actions/file.h"
+#include "deepseek_client.h"
 
-static const char *CallName(const cJSON *call)
+static BOOL model_allowed(const char *name)
 {
-    cJSON *function = cJSON_GetObjectItemCaseSensitive(call, "function");
-    return function ? cJSON_GetStringValue(
-        cJSON_GetObjectItemCaseSensitive(function, "name")) : NULL;
+    return name && (!strcmp(name, "get_current_time") || !strcmp(name, "open_app"));
 }
 
-static const char *CallArguments(const cJSON *call)
+/* 明确区分云端可见的功能和只能由用户本人输入的命令。 */
+cJSON *Engine_Tools(void)
 {
-    cJSON *function = cJSON_GetObjectItemCaseSensitive(call, "function");
-    return function ? cJSON_GetStringValue(
-        cJSON_GetObjectItemCaseSensitive(function, "arguments")) : NULL;
+    int count;
+    const ActionDef *const *defs = Action_GetAll(&count);
+    cJSON *tools = cJSON_CreateArray();
+    for (int i = 0; i < count; ++i) {
+        const ActionDef *d = defs[i];
+        if (!model_allowed(d->name)) continue;
+        cJSON *item = cJSON_CreateObject();
+        cJSON_AddStringToObject(item, "type", "function");
+        cJSON *fn = cJSON_AddObjectToObject(item, "function");
+        cJSON_AddStringToObject(fn, "name", d->name);
+        cJSON_AddStringToObject(fn, "description", d->description);
+        cJSON_AddItemToObject(fn, "parameters", cJSON_Parse(d->schema_json));
+        cJSON_AddItemToArray(tools, item);
+    }
+    return tools;
 }
 
-/* 按工具定义中的 order 排序（文档 4.3） */
-static int CompareCalls(const void *left, const void *right)
+char *Engine_ModelCall(const char *name, const char *arguments)
 {
-    const cJSON *a = *(const cJSON *const *)left;
-    const cJSON *b = *(const cJSON *const *)right;
-    const ActionDef *da = Action_Find(CallName(a));
-    const ActionDef *db = Action_Find(CallName(b));
-    int oa = da ? da->order : 999;
-    int ob = db ? db->order : 999;
-    return oa - ob;
+    char *out = NULL;
+    cJSON *args = arguments ? cJSON_ParseWithOpts(arguments, NULL, 1) : NULL;
+    if (model_allowed(name) && cJSON_IsObject(args))
+        Action_Dispatch(name, args, &out);
+    cJSON_Delete(args);
+    return out ? out : _strdup("{\"ok\":false,\"result\":\"拒绝调用，工具或参数无效。\"}");
 }
 
-/* “说一句话打开软件”：本地替身把自然语言映射为 tool_calls。
-   第 4-6 天接入真实模型后，用模型返回的 tool_calls 替换本函数。 */
-cJSON *Engine_MockToolCalls(const char *user_text)
+static wchar_t *invoke(const char *name, cJSON *args)
 {
-    const char *app = NULL;
-    cJSON *calls;
-    cJSON *call;
-    cJSON *function;
-    char arguments[128];
-
-    if (!user_text) {
-        return NULL;
-    }
-
-    if (strstr(user_text, "记事本")) {
-        app = "记事本";
-    } else if (strstr(user_text, "计算器")) {
-        app = "计算器";
-    } else if (strstr(user_text, "画图")) {
-        app = "画图";
-    } else if (strstr(user_text, "资源管理器")) {
-        app = "资源管理器";
-    }
-
-    if (!app || !(strstr(user_text, "打开") || strstr(user_text, "启动") ||
-                  strstr(user_text, "运行"))) {
-        return NULL;
-    }
-
-    calls = cJSON_CreateArray();
-    call = cJSON_CreateObject();
-    function = cJSON_CreateObject();
-    if (!calls || !call || !function) {
-        cJSON_Delete(calls);
-        cJSON_Delete(call);
-        cJSON_Delete(function);
-        return NULL;
-    }
-
-    cJSON_AddStringToObject(call, "id", "call_mock_1");
-    cJSON_AddStringToObject(call, "type", "function");
-    cJSON_AddStringToObject(function, "name", "open_app");
-    snprintf(arguments, sizeof(arguments), "{\"app\":\"%s\"}", app);
-    cJSON_AddStringToObject(function, "arguments", arguments);
-    cJSON_AddItemToObject(call, "function", function);
-    cJSON_AddItemToArray(calls, call);
-    return calls;
+    char *out = NULL;
+    Action_Dispatch(name, args, &out);
+    cJSON_Delete(args);
+    cJSON *response = out ? cJSON_Parse(out) : NULL;
+    const char *result = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(response, "result"));
+    wchar_t *text = decode_utf8(result ? result : "本机操作失败。");
+    cJSON_Delete(response);
+    free(out);
+    return text;
 }
 
-/* 排序后逐个分发，返回 role=tool 消息数组（文档 4.3 / 5.5） */
-cJSON *Engine_RunToolCalls(const cJSON *tool_calls)
+static void add_text(cJSON *object, const char *key, const wchar_t *text)
 {
-    cJSON *messages = cJSON_CreateArray();
-    int count = cJSON_GetArraySize(tool_calls);
-    const cJSON **items;
-    int i;
+    char *s = encode_utf8(text);
+    if (s) cJSON_AddStringToObject(object, key, s);
+    free(s);
+}
 
-    if (!messages || count <= 0) {
-        return messages;
+static const wchar_t *skip_space(const wchar_t *s)
+{
+    while (*s == L' ' || *s == L'\t') ++s;
+    return s;
+}
+
+wchar_t *Engine_Local(const wchar_t *input)
+{
+    if (!wcscmp(input, L"/帮助") || !wcscmp(input, L"/工具")) {
+        return _wcsdup(L"本机命令（不会发给模型）\n"
+            L"/时间    /打开 计算器    /打开 记事本\n"
+            L"/切换 记事本    /输入 记事本|你好，小蓝\n"
+            L"/点击 500 300    /沙箱    /删除 示例.txt\n"
+            L"输入前请先把光标放在目标编辑区，窗口标题请尽量写完整。"
+            L"删除仅限沙箱根目录的单个文件。");
     }
-
-    items = (const cJSON **)malloc((size_t)count * sizeof(*items));
-    if (!items) {
-        return messages;
+    if (!wcscmp(input, L"/时间") || !wcscmp(input, L"现在几点") ||
+        !wcscmp(input, L"现在几点了") || !wcscmp(input, L"现在几点了？") ||
+        !wcscmp(input, L"当前时间"))
+        return invoke("get_current_time", cJSON_CreateObject());
+    if (!wcscmp(input, L"/沙箱")) {
+        char path[2048];
+        return File_GetSandboxDir(path, sizeof(path)) ? decode_utf8(path) : _wcsdup(L"沙箱目录不可用。");
     }
-    for (i = 0; i < count; ++i) {
-        items[i] = cJSON_GetArrayItem(tool_calls, i);
+    const wchar_t *p = input;
+    if (!wcsncmp(p, L"请", 1)) ++p;
+    if (!wcsncmp(p, L"帮我", 2)) p += 2;
+    if (!wcsncmp(p, L"打开", 2) || !wcsncmp(p, L"启动", 2) ||
+        !wcsncmp(p, L"/打开", 3)) {
+        p = skip_space(p + (*p == L'/' ? 3 : 2));
+        cJSON *args = cJSON_CreateObject();
+        size_t chars = wcslen(p);
+        while (chars && wcschr(L"。！.! ", p[chars-1])) --chars;
+        wchar_t name[64] = {0};
+        if (chars < _countof(name)) wcsncpy_s(name, _countof(name), p, chars);
+        add_text(args, "app", name);
+        return invoke("open_app", args);
     }
-    qsort((void *)items, (size_t)count, sizeof(items[0]), CompareCalls);
-
-    for (i = 0; i < count; ++i) {
-        const char *name = CallName(items[i]);
-        const char *id = cJSON_GetStringValue(
-            cJSON_GetObjectItemCaseSensitive(items[i], "id"));
-        const char *arguments = CallArguments(items[i]);
-        cJSON *args = arguments ? cJSON_Parse(arguments) : cJSON_CreateObject();
-        cJSON *message;
-        char *output = NULL;
-
-        if (!name) {
-            cJSON_Delete(args);
-            continue;
-        }
-        if (!args) {
-            args = cJSON_CreateObject();
-        }
-
-        Action_Dispatch(name, args, &output);
-
-        message = cJSON_CreateObject();
-        if (message) {
-            cJSON_AddStringToObject(message, "role", "tool");
-            cJSON_AddStringToObject(message, "name", name);
-            cJSON_AddStringToObject(message, "tool_call_id", id ? id : "");
-            cJSON_AddStringToObject(message, "content", output ? output : "{}");
-            cJSON_AddItemToArray(messages, message);
-        }
-
-        free(output);
-        cJSON_Delete(args);
+    if (*input != L'/') return NULL;
+    if (!wcsncmp(input, L"/切换 ", 4)) {
+        cJSON *args = cJSON_CreateObject();
+        add_text(args, "title", skip_space(input + 4));
+        return invoke("activate_window", args);
     }
-
-    free(items);
-    return messages;
+    if (!wcsncmp(input, L"/输入 ", 4)) {
+        p = skip_space(input + 4);
+        const wchar_t *bar = wcschr(p, L'|');
+        if (!bar || bar == p || bar - p > 255 || !bar[1])
+            return _wcsdup(L"请按这个格式输入：/输入 记事本|你好，小蓝");
+        wchar_t title[256];
+        wcsncpy_s(title, _countof(title), p, (size_t)(bar - p));
+        cJSON *args = cJSON_CreateObject();
+        add_text(args, "title", title);
+        add_text(args, "text", bar + 1);
+        return invoke("type_text", args);
+    }
+    if (!wcsncmp(input, L"/点击 ", 4)) {
+        int x, y;
+        wchar_t extra[2];
+        if (swscanf_s(input + 4, L"%d %d %1ls", &x, &y, extra, 2u) != 2)
+            return _wcsdup(L"请输入两个屏幕坐标，例如 /点击 500 300");
+        cJSON *args = cJSON_CreateObject();
+        cJSON_AddNumberToObject(args, "x", x);
+        cJSON_AddNumberToObject(args, "y", y);
+        return invoke("mouse_click", args);
+    }
+    if (!wcsncmp(input, L"/删除 ", 4)) {
+        char root[2048], path[3200];
+        p = skip_space(input + 4);
+        if (!*p || wcslen(p) > 255 || wcspbrk(p, L"\\/:*?\"<>|\r\n") ||
+            p[wcslen(p)-1] == L'.' || !File_GetSandboxDir(root, sizeof(root)))
+            return _wcsdup(L"仅支持删除沙箱根目录的普通文件，请只填文件名。");
+        char *leaf = encode_utf8(p);
+        if (!leaf) return _wcsdup(L"文件名无效。");
+        snprintf(path, sizeof(path), "%s\\%s", root, leaf);
+        free(leaf);
+        cJSON *args = cJSON_CreateObject();
+        cJSON_AddStringToObject(args, "path", path);
+        return invoke("delete_file", args);
+    }
+    return _wcsdup(L"没有识别出这条本机命令。发送 /帮助 查看用法。");
 }

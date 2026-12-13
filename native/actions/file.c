@@ -9,7 +9,7 @@
 #include <windows.h>
 
 #include "actions/file.h"
-#include "third_party/cJSON.h"
+#include "cJSON.h"
 
 #define SANDBOX_SUBDIR L"\\AISprite\\sandbox"
 #define PATH_CAP 1024
@@ -181,12 +181,23 @@ static BOOL ResolveDeletablePath(const cJSON *args, wchar_t *target, int cap,
         return FALSE;
     }
 
+    /* 仅沙箱根目录的普通文件，拒绝子路径、数据流及重解析点。 */
+    const wchar_t *leaf = target + wcslen(root_norm) + 1;
+    wchar_t parent[PATH_CAP];
+    CopyWide(parent, PATH_CAP, root_norm);
+    *wcsrchr(parent, L'\\') = 0;
+    if (wcspbrk(leaf, L"\\/:") ||
+        (GetFileAttributesW(parent) & FILE_ATTRIBUTE_REPARSE_POINT) ||
+        (GetFileAttributesW(root_norm) & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        *out_msg = MakeResult(FALSE, "只允许操作沙箱根目录中的普通文件。");
+        return FALSE;
+    }
     attrs = GetFileAttributesW(target);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         *out_msg = MakeResult(FALSE, "文件不存在或无法访问。");
         return FALSE;
     }
-    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+    if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
         *out_msg = MakeResult(FALSE, "delete_file 仅支持单个文件，不支持目录。");
         return FALSE;
     }

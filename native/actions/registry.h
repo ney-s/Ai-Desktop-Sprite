@@ -2,7 +2,7 @@
 #define ACTIONS_REGISTRY_H
 
 #include <windows.h>
-#include "third_party/cJSON.h"
+#include "cJSON.h"
 
 /* 风险分级（文档 4.6 / 6） */
 typedef enum {
@@ -25,7 +25,7 @@ typedef struct {
 BOOL Action_Register(const ActionDef *def);
 const ActionDef *Action_Find(const char *name);
 
-/* 分发：参数校验 → 黑名单 → 风险确认 → 执行 */
+/* 分发：参数校验 → 应用白名单 → 风险确认 → 执行 */
 int Action_Dispatch(const char *name, const cJSON *args, char **out_msg);
 
 /* 初始化：汇总 actions/system 与 actions/file 并排序 */

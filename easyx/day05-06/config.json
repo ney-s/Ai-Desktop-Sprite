@@ -1,8 +1,0 @@
-{
-  "api_url": "https://api.deepseek.com/v1/chat/completions",
-  "api_key": "YOUR_API_KEY_HERE",
-  "model": "deepseek-chat",
-  "system_prompt": "你是用户的桌面精灵小蓝。回答要简洁、友好，使用中文。遇到不确定的事情要说明不确定，不要编造。",
-  "max_rounds": 10,
-  "mock": false
-}

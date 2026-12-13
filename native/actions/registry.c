@@ -13,7 +13,7 @@
 #include "actions/system.h"
 #include "core/log.h"
 #include "core/security.h"
-#include "third_party/cJSON.h"
+#include "cJSON.h"
 
 #define MAX_ACTIONS 32
 
@@ -217,7 +217,10 @@ static BOOL TypeMatches(const char *expected, const cJSON *value)
     if (strcmp(expected, "string") == 0) {
         return cJSON_IsString(value);
     }
-    if (strcmp(expected, "number") == 0 || strcmp(expected, "integer") == 0) {
+    if (strcmp(expected, "integer") == 0) {
+        return cJSON_IsNumber(value) && value->valuedouble == (double)value->valueint;
+    }
+    if (strcmp(expected, "number") == 0) {
         return cJSON_IsNumber(value);
     }
     if (strcmp(expected, "boolean") == 0) {
@@ -250,6 +253,16 @@ static BOOL ValidateArgs(const ActionDef *def, const cJSON *args, char **out_msg
 
     required = cJSON_GetObjectItemCaseSensitive(schema, "required");
     properties = cJSON_GetObjectItemCaseSensitive(schema, "properties");
+    const cJSON *arg;
+    cJSON_ArrayForEach(arg, args) {
+        cJSON *field = cJSON_GetObjectItemCaseSensitive(properties, arg->string);
+        if (!field || cJSON_GetObjectItemCaseSensitive(args, arg->string) != arg ||
+            !TypeMatches(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(field, "type")), arg)) {
+            *out_msg = ResultJson(FALSE, NULL, "参数名或类型有误，或参数重复。");
+            cJSON_Delete(schema);
+            return FALSE;
+        }
+    }
     count = cJSON_GetArraySize(required);
 
     for (i = 0; i < count; ++i) {
@@ -286,18 +299,7 @@ static BOOL ValidateArgs(const ActionDef *def, const cJSON *args, char **out_msg
     return TRUE;
 }
 
-static void LogCall(const ActionDef *def, const cJSON *args)
-{
-    char *text = args ? cJSON_PrintUnformatted(args) : NULL;
-
-    Log_Write("INFO", "调用 name=%s risk=L%d args=%.300s",
-              def->name, (int)def->risk, text ? text : "{}");
-    if (text) {
-        cJSON_free(text);
-    }
-}
-
-/* 分发：参数校验 → 黑名单 → 风险确认 → 执行（文档 4.4） */
+/* 分发：参数校验 → 应用白名单 → 风险确认 → 执行（文档 4.4） */
 int Action_Dispatch(const char *name, const cJSON *args, char **out_msg)
 {
     const ActionDef *def;
@@ -310,7 +312,7 @@ int Action_Dispatch(const char *name, const cJSON *args, char **out_msg)
 
     def = Action_Find(name);
     if (!def) {
-        Log_Write("WARN", "未知工具：%s", name ? name : "(null)");
+        Log_Write("WARN", "拒绝未注册的工具");
         *out_msg = ResultJson(FALSE, NULL, "未知工具");
         return -1;
     }
@@ -326,7 +328,7 @@ int Action_Dispatch(const char *name, const cJSON *args, char **out_msg)
         return -2;
     }
 
-    LogCall(def, args);
+    Log_Write("INFO", "调用 name=%s risk=L%d", def->name, (int)def->risk);
 
     /* 路径类工具先做沙箱校验，非法路径不进入确认流程（文档 4.4 步骤 1-2） */
     if (strcmp(def->name, "delete_file") == 0 &&
@@ -336,27 +338,16 @@ int Action_Dispatch(const char *name, const cJSON *args, char **out_msg)
         return -2;
     }
 
-    /* 黑名单命中直接拒绝，不进入确认流程（文档 4.6） */
-    if (strcmp(def->name, "run_command") == 0 && args) {
-        const char *command = cJSON_GetStringValue(
-            cJSON_GetObjectItemCaseSensitive(args, "command"));
-        if (command && Sec_IsBlacklisted(command)) {
-            Log_Write("WARN", "安全拦截：%s 命中黑名单", def->name);
-            *out_msg = ResultJson(FALSE, "blocked", "命令命中黑名单，已拒绝执行。");
-            return -4;
-        }
-    }
 
-    /* 仅 L2 弹确认框（文档 4.6 / 4.4） */
-    if (Sec_CheckRisk(def->risk)) {
-        if (!Sec_Confirm(def->name, args)) {
-            if (Sec_GetConfirmMode() == SEC_CONFIRM_INTERACTIVE) {
-                Log_Write("WARN", "用户拒绝：%s", def->name);
-            }
-            *out_msg = ResultJson(FALSE, "denied", "用户拒绝了该高风险操作。");
-            return -3;
-        }
-        Log_Write("INFO", "用户确认：%s", def->name);
+    if (strcmp(def->name, "open_app") == 0 &&
+        !System_IsAllowed(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args, "app")))) {
+        *out_msg = ResultJson(FALSE, "blocked", "只支持记事本、计算器、画图和资源管理器。");
+        return -4;
+    }
+    if (Sec_CheckRisk(def->risk) && !Sec_Confirm(def->name, args)) {
+        Log_Write("WARN", "用户取消或无法确认：%s", def->name);
+        *out_msg = ResultJson(FALSE, "denied", "已取消，未执行该操作。");
+        return -3;
     }
 
     result = def->handler(args, out_msg);
@@ -364,7 +355,6 @@ int Action_Dispatch(const char *name, const cJSON *args, char **out_msg)
         *out_msg = ResultJson(result == 0, NULL, result == 0 ? "执行完成" : "执行失败");
     }
 
-    Log_Write(result == 0 ? "INFO" : "WARN", "结果 name=%s rc=%d msg=%.300s",
-              def->name, result, *out_msg ? *out_msg : "");
+    Log_Write(result == 0 ? "INFO" : "WARN", "结果 name=%s rc=%d", def->name, result);
     return result;
 }

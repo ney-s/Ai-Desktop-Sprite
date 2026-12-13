@@ -1,46 +1,35 @@
-# AI 桌面精灵
+# AI 桌面精灵 · 小蓝
 
-Windows 桌面智能助手团队项目。当前网页演示通过 Node.js 服务连接 DeepSeek C 模块和 Win32 本机工具。
+Windows 10 / 11 x64 实训项目。双击 `AISprite.exe` 进入聊天，点右上角的「桌宠模式」把小蓝放到桌面。一次只运行一个实例。
 
-## 目录说明
+## 1.0 版本
 
-- `index.html` 和 `*.js`：网页界面、聊天上下文和本地 Node.js 服务。
-- `app/ai/`：DeepSeek C 模块。网页和独立 C/C++ 调用接口共用同一套 WinHTTP 实现。
-- `native/`：本机操作工具，独立编译。
-- `easyx/`：第 2 天桌宠与第 5~6 天聊天窗口，EasyX 可视化实现，独立编译。
+1.0 合并了 EasyX 桌宠、聊天窗口和本机工具。聊天使用 DeepSeek C 模块，支持中文输入、流式回复和多轮对话。顶部的「联网搜索」默认关闭，开启后会展示模型返回的网页来源。网络请求由同一个 DeepSeek API Key 验证。
 
-## 运行网页演示
+## 从哪里打开
 
-1. 安装 Node.js 和 Visual Studio 的「使用 C++ 的桌面开发」组件。在 Windows 用户环境变量中设置 `DEEPSEEK_API_KEY`，然后打开新的 **x64 Native Tools Command Prompt for VS**。
-2. 在仓库根目录执行下面的命令。第一个脚本编译模型调用程序，第二个脚本仅在需要本机工具时执行。
+- 成品包解压后，直接运行根目录的 `AISprite.exe`。源代码仓库不跟踪编译产物。
+- 从 Gitee 拉取代码后，双击 `AISprite.sln`，选择 **Release / x64**，按 **Ctrl + F5**。生成文件在 `build/Release/AISprite.exe`。
+- 编译需要 Visual Studio 2022 或 2026 的「使用 C++ 的桌面开发」、Windows SDK 和适配该版本的 EasyX x64。工程默认在 `$(VCInstallDir)Auxiliary\VS` 查找 EasyX 的 include 和 lib/x64。全项目仅一个启动项。
 
-```bat
-app\ai\build_web.bat
-native\build.bat
-node server.js
-```
+## 第一次运行
 
-3. 浏览器打开 `http://127.0.0.1:3000`，在「模型设置」选择 **DeepSeek C 模块**。发送一条消息，页面会将对话交给 `server.js`，后者通过 `app/ai/deepseek_web.exe` 调用 `deepseek_client.c`。界面继续按原有方式接收流式回复。
+1. 点击「查看时间」验证本机工具。点「打开计算器」会显示确认框。关闭确认框或选「否」即可取消。
+2. 要使用 DeepSeek，在 Windows「编辑帐户的环境变量」里设置用户变量 `DEEPSEEK_API_KEY`。关闭程序和旧的 Visual Studio 窗口，重新打开。不要把密钥写入源码、截图或发给组员。
+3. 输入「我喜欢蓝色」，再问「我喜欢什么颜色」。成功时回复逐段出现，顶部记忆计数增加。普通对话和近期上下文会通过 HTTPS 发给 DeepSeek，调用使用个人 API 额度。左下角的模型名代表检测到密钥，实际联网以成功回复为准。
+4. 「新对话」清空内存中的记录。关闭窗口退出。桌宠模式下单击小蓝返回聊天，按住拖动，右键可以回到右下角或退出。
 
-后端模式使用 `deepseek-flash`。浏览器直连的 Base URL、模型名和 Key 设置仅用于直连模式。单独使用 C 接口或接入 EasyX 时，可参阅 [AI 模块接入说明](app/ai/接入说明.md)。本机工具说明见 [native 使用说明](native/使用说明.md)。
+## 模块分工
 
-## 运行 EasyX 可视化版
+| 目录 | 作用 |
+| --- | --- |
+| `app/main.c` | C 入口 wWinMain、窗口消息、中文输入、切换桌宠、确认交互 |
+| `app/chat.c` | C 后台线程、逐行解析流式回复、对话记忆和工具结果回传 |
+| `app/ai/` | 团队的 DeepSeek C 模块、WinHTTP 和 cJSON 1.7.19 |
+| `native/` | C 工具分发、窗口和文件操作、安全确认、日志 |
+| `easyx/view.cpp` | 唯一的 C++ 源文件，通过 `view.h` 的 C 接口提供 EasyX 离屏绘图和按钮位置 |
+| `tests/checks.c` | 由同一入口运行的离线检查 |
 
-需要另外安装 [EasyX](https://easyx.cn)，然后在 **x64 Native Tools Command Prompt for VS** 中执行：
+项目配置显式将 .c 按 C11 编译，只有 EasyX 绘图文件按 C++ 编译。Windows 负责窗口、原生输入框和确认框，EasyX 绘制背景、对话气泡、按钮和精灵。没有网页服务或脚本运行依赖。
 
-```bat
-easyx\build.bat
-```
-
-生成两个程序：
-
-- `easyx\day02-sprite\Day2Sprite.exe`：透明置顶的人形桌宠，左键拖动、右键菜单。
-- `easyx\day05-06\Day56GUI.exe`：可视化聊天窗口，读取 `easyx\day05-06\config.json` 中的模型配置，填写真实 Key 后即可联网对话；未填写时使用本地模拟回复。
-
-桌宠右键菜单的「和小蓝聊天」会启动同目录规则下的 `Day56GUI.exe`。
-
-## 协作规范
-
-- 全部源码统一使用 UTF-8，文件名使用英文小写和下划线。
-- 程序保留一个 `main` 入口。各成员只负责自己的业务模块，合并前共享接口约定。
-- 使用团队约定的 Git 仓库和分支，不提交 API Key、本地配置、IDE 缓存或编译产物。
+详见 [运行与验收](docs/启动项目.md)、[功能与边界](docs/项目功能介绍.md)、[AI 接口](app/ai/接入说明.md) 和 [本机操作](native/使用说明.md)。原有分阶段演示视频、早期规划书仅供历史参考。

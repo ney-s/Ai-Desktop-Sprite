@@ -8,7 +8,7 @@
 
 #include "core/log.h"
 
-#define LOG_FILE "spirit.log"
+#include <wchar.h>
 
 void Log_Write(const char *level, const char *fmt, ...)
 {
@@ -16,7 +16,14 @@ void Log_Write(const char *level, const char *fmt, ...)
     SYSTEMTIME st;
     va_list ap;
 
-    fp = fopen(LOG_FILE, "a");
+    wchar_t path[MAX_PATH];
+    DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
+    if (!len || len > MAX_PATH - 24) return;
+    wcscat_s(path, MAX_PATH, L"\\AISprite");
+    CreateDirectoryW(path, NULL);
+    if (GetFileAttributesW(path) & FILE_ATTRIBUTE_REPARSE_POINT) return;
+    wcscat_s(path, MAX_PATH, L"\\spirit.log");
+    fp = _wfopen(path, L"a");
     if (!fp) {
         return;
     }

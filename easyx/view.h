@@ -1,0 +1,31 @@
+#pragma once
+#include <windows.h>
+
+#define VIEW_W 920
+#define VIEW_H 620
+#define PET_W 200
+#define PET_H 258
+#define PET_KEY RGB(255,0,255)
+#define MAX_DISPLAY 60
+enum { BOT, USER_MSG, LOCAL_MSG, ERROR_MSG };
+enum { BTN_NONE, BTN_SEND, BTN_NEW, BTN_PET, BTN_TIME, BTN_CALC, BTN_NOTE, BTN_HELP, BTN_COPY, BTN_SEARCH, BTN_STUDY, BTN_PLAN, BTN_COUNT };
+typedef struct {
+    int kind;
+    wchar_t *text;
+    int width, height;
+} Bubble;
+typedef struct {
+    Bubble items[MAX_DISPLAY];
+    int count, rounds, scroll, hover;
+    BOOL busy, has_key, focused, web_search;
+} View;
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+int View_Hit(int x, int y);
+void View_Chat(HDC dc, View *view);
+void View_Pet(HDC dc, BOOL hint, BOOL busy);
+#ifdef __cplusplus
+}
+#endif

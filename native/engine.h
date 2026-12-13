@@ -1,12 +1,7 @@
-#ifndef ENGINE_H
-#define ENGINE_H
+#pragma once
+#include "actions/registry.h"
 
-#include "third_party/cJSON.h"
-
-/* 本地替身：把自然语言映射为 tool_calls（第 4-6 天接入真实模型后替换） */
-cJSON *Engine_MockToolCalls(const char *user_text);
-
-/* 按 order 排序后逐个分发，返回 role=tool 消息数组 */
-cJSON *Engine_RunToolCalls(const cJSON *tool_calls);
-
-#endif
+/* 本地命令先于大模型识别，返回值由调用方 free。NULL 表示普通对话。 */
+wchar_t *Engine_Local(const wchar_t *input);
+cJSON *Engine_Tools(void);
+char *Engine_ModelCall(const char *name, const char *arguments);
