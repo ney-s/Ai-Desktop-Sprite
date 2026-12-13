@@ -9,5 +9,6 @@ const ActionDef *System_GetActions(int *count);
 /* 打开应用（文档 7.1 actions/system 接口） */
 BOOL System_IsAllowed(const char *name);
 int Act_OpenApp(const cJSON *args, char **out_msg);
+BOOL System_CheckDrive(const cJSON *args, char **out_msg);
 
 #endif

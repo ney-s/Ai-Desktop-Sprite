@@ -344,6 +344,10 @@ int Action_Dispatch(const char *name, const cJSON *args, char **out_msg)
         *out_msg = ResultJson(FALSE, "blocked", "只支持记事本、计算器、画图和资源管理器。");
         return -4;
     }
+    if (strcmp(def->name,"open_drive") == 0 && !System_CheckDrive(args,out_msg)) {
+        Log_Write("WARN","盘符校验失败");
+        return -2;
+    }
     if (Sec_CheckRisk(def->risk) && !Sec_Confirm(def->name, args)) {
         Log_Write("WARN", "用户取消或无法确认：%s", def->name);
         *out_msg = ResultJson(FALSE, "denied", "已取消，未执行该操作。");

@@ -63,8 +63,45 @@ static void add_text(cJSON *object, const char *key, const wchar_t *text)
 
 static const wchar_t *skip_space(const wchar_t *s)
 {
-    while (*s == L' ' || *s == L'\t') ++s;
+    while (*s == L' ' || *s == L'\t' || *s == L'　') ++s;
     return s;
+}
+
+static wchar_t drive_letter(wchar_t ch)
+{
+    if (ch >= L'ａ' && ch <= L'ｚ') return L'A' + (ch - L'ａ');
+    if (ch >= L'Ａ' && ch <= L'Ｚ') return L'A' + (ch - L'Ａ');
+    if (ch >= L'a' && ch <= L'z') return L'A' + (ch - L'a');
+    return ch >= L'A' && ch <= L'Z' ? ch : 0;
+}
+
+static wchar_t *open_target(const wchar_t *target)
+{
+    size_t length = wcslen(target);
+    while (length && wcschr(L"。！.! \t　",target[length-1])) --length;
+    if (!length || length >= 64)
+        return _wcsdup(L"请输入应用名或盘符，例如「打开计算器」或「打开 C 盘」。");
+
+    wchar_t name[64];
+    wcsncpy_s(name,_countof(name),target,length);
+    wchar_t letter = drive_letter(name[0]);
+    if (letter) {
+        const wchar_t *suffix = skip_space(name+1);
+        if (!wcscmp(suffix,L"盘") || !wcscmp(suffix,L"盘根目录") ||
+            !wcscmp(suffix,L"盘的根目录") || !wcscmp(suffix,L":") ||
+            !wcscmp(suffix,L":\\") || !wcscmp(suffix,L":/") ||
+            !wcscmp(suffix,L"：") || !wcscmp(suffix,L"：\\")) {
+            wchar_t root[] = {letter,L':',L'\\',0};
+            cJSON *args = cJSON_CreateObject();
+            add_text(args,"root",root);
+            return invoke("open_drive",args);
+        }
+        if (*suffix == L':' || *suffix == L'：' || *suffix == L'盘')
+            return _wcsdup(L"只支持打开盘符根目录，例如「打开 C 盘」。");
+    }
+    cJSON *args = cJSON_CreateObject();
+    add_text(args,"app",name);
+    return invoke("open_app",args);
 }
 
 wchar_t *Engine_Local(const wchar_t *input)
@@ -72,6 +109,7 @@ wchar_t *Engine_Local(const wchar_t *input)
     if (!wcscmp(input, L"/帮助") || !wcscmp(input, L"/工具")) {
         return _wcsdup(L"本机命令（不会发给模型）\n"
             L"/时间    /打开 计算器    /打开 记事本\n"
+            L"/打开 C 盘    /打开 D 盘\n"
             L"/切换 记事本    /输入 记事本|你好，小蓝\n"
             L"/点击 500 300    /沙箱    /删除 示例.txt\n"
             L"输入前请先把光标放在目标编辑区，窗口标题请尽量写完整。"
@@ -86,19 +124,11 @@ wchar_t *Engine_Local(const wchar_t *input)
         return File_GetSandboxDir(path, sizeof(path)) ? decode_utf8(path) : _wcsdup(L"沙箱目录不可用。");
     }
     const wchar_t *p = input;
-    if (!wcsncmp(p, L"请", 1)) ++p;
-    if (!wcsncmp(p, L"帮我", 2)) p += 2;
+    if (!wcsncmp(p, L"请", 1)) p = skip_space(p+1);
+    if (!wcsncmp(p, L"帮我", 2)) p = skip_space(p+2);
     if (!wcsncmp(p, L"打开", 2) || !wcsncmp(p, L"启动", 2) ||
-        !wcsncmp(p, L"/打开", 3)) {
-        p = skip_space(p + (*p == L'/' ? 3 : 2));
-        cJSON *args = cJSON_CreateObject();
-        size_t chars = wcslen(p);
-        while (chars && wcschr(L"。！.! ", p[chars-1])) --chars;
-        wchar_t name[64] = {0};
-        if (chars < _countof(name)) wcsncpy_s(name, _countof(name), p, chars);
-        add_text(args, "app", name);
-        return invoke("open_app", args);
-    }
+        !wcsncmp(p, L"/打开", 3))
+        return open_target(skip_space(p + (*p == L'/' ? 3 : 2)));
     if (*input != L'/') return NULL;
     if (!wcsncmp(input, L"/切换 ", 4)) {
         cJSON *args = cJSON_CreateObject();

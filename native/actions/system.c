@@ -109,6 +109,58 @@ int Act_OpenApp(const cJSON *args, char **out_msg)
     return 0;
 }
 
+BOOL System_CheckDrive(const cJSON *args, char **out_msg)
+{
+    const char *root = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args,"root"));
+    if (!root || strlen(root) != 3 || root[0] < 'A' || root[0] > 'Z' ||
+        root[1] != ':' || root[2] != '\\') {
+        *out_msg = MakeResult(FALSE,"请使用盘符根目录，例如 C:\\。");
+        return FALSE;
+    }
+
+    DWORD drives = GetLogicalDrives();
+    if (!drives) {
+        *out_msg = MakeResult(FALSE,"无法读取 Windows 的盘符列表。");
+        return FALSE;
+    }
+    if (!(drives & (1UL << (root[0]-'A')))) {
+        char message[80];
+        snprintf(message,sizeof(message),"当前电脑没有 %c 盘。",root[0]);
+        *out_msg = MakeResult(FALSE,message);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static int Act_OpenDrive(const cJSON *args, char **out_msg)
+{
+    if (!System_CheckDrive(args,out_msg)) return -1;
+    const char *root = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args,"root"));
+    wchar_t folder[] = {(wchar_t)root[0],L':',L'\\',0};
+    UINT type = GetDriveTypeW(folder);
+    if (type == DRIVE_REMOTE || type == DRIVE_NO_ROOT_DIR || type == DRIVE_UNKNOWN) {
+        *out_msg = MakeResult(FALSE,"此盘符不是当前可打开的本地驱动器。");
+        return -1;
+    }
+
+    SHELLEXECUTEINFOW request = {0};
+    request.cbSize = sizeof(request);
+    request.fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC;
+    request.lpVerb = L"open";
+    request.lpFile = folder;
+    request.nShow = SW_SHOWNORMAL;
+    char message[128];
+    BOOL opened = ShellExecuteExW(&request);
+    if (opened) {
+        snprintf(message,sizeof(message),"已在资源管理器中打开 %c 盘。",root[0]);
+    } else {
+        snprintf(message,sizeof(message),"打开 %c 盘失败（Windows 错误 %lu）。",
+            root[0],(unsigned long)GetLastError());
+    }
+    *out_msg = MakeResult(opened,message);
+    return opened ? 0 : -1;
+}
+
 static int Act_GetTime(const cJSON *args, char **out_msg)
 {
     SYSTEMTIME st;
@@ -126,6 +178,9 @@ static const char kSchemaOpenApp[] =
     "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\","
     "\"enum\":[\"记事本\",\"计算器\",\"画图\",\"资源管理器\"]}},\"required\":[\"app\"]}";
 
+static const char kSchemaOpenDrive[] =
+    "{\"type\":\"object\",\"properties\":{\"root\":{\"type\":\"string\"}},\"required\":[\"root\"]}";
+
 static const char kSchemaGetTime[] =
     "{\"type\":\"object\",\"properties\":{},\"required\":[]}";
 
@@ -134,7 +189,9 @@ static const ActionDef kActions[] = {
     { "get_current_time", "获取本机当前时间。", RISK_L0,
       kSchemaGetTime, Act_GetTime, 11 },
     { "open_app", "仅在用户明确要求打开记事本、计算器、画图、资源管理器时使用。", RISK_L1,
-      kSchemaOpenApp, Act_OpenApp, 15 }
+      kSchemaOpenApp, Act_OpenApp, 15 },
+    { "open_drive", "在资源管理器中打开本地盘符根目录。", RISK_L1,
+      kSchemaOpenDrive, Act_OpenDrive, 17 }
 };
 
 const ActionDef *System_GetActions(int *count)

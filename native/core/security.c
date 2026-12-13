@@ -9,6 +9,15 @@ BOOL Sec_CheckRisk(RiskLevel risk) { return risk != RISK_L0; }
 BOOL Sec_Confirm(const char *name, const cJSON *args)
 {
     if (!IsWindow(owner) || !name || !args) return FALSE;
+    if (!strcmp(name,"open_drive")) {
+        const char *root = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args,"root"));
+        if (!root || !*root) return FALSE;
+        wchar_t prompt[128];
+        swprintf_s(prompt,_countof(prompt),L"在资源管理器中打开 %lc 盘（%lc:\\）？",
+            (wchar_t)root[0],(wchar_t)root[0]);
+        return MessageBoxW(owner,prompt,L"小蓝  ·  确认本机操作",
+            MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2|MB_SETFOREGROUND) == IDYES;
+    }
     const wchar_t *effect = L"启动应用";
     if (!strcmp(name, "delete_file")) effect = L"永久删除这个沙箱文件，无法撤销";
     if (!strcmp(name, "mouse_click")) effect = L"在指定屏幕坐标单击，请先核对该位置";

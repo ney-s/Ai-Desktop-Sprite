@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
@@ -22,7 +23,7 @@ int RunChecks(void)
 {
     int count=0;
     const ActionDef *const *defs=Action_GetAll(&count);
-    CHECK(count==6);
+    CHECK(count==7);
     for (int i=1;i<count;++i) CHECK(defs[i]->order > defs[i-1]->order);
     CHECK(dispatch("get_current_time","{}")==0);
     CHECK(dispatch("unknown","{}")==-1);
@@ -31,6 +32,28 @@ int RunChecks(void)
     CHECK(dispatch("open_app","{\"app\":\"未登记\"}")==-4);
     CHECK(dispatch("open_app","{\"app\":\"计算器\",\"args\":\"other\"}")==-2);
     CHECK(dispatch("open_app","{\"app\":\"计算器\"}")==-3);
+    CHECK(dispatch("open_drive","{}")==-2);
+    CHECK(dispatch("open_drive","{\"root\":\"C:\\\\Windows\"}")==-2);
+    CHECK(dispatch("open_drive","{\"root\":\"\\\\\\\\server\\\\share\"}")==-2);
+    DWORD drives=GetLogicalDrives();
+    CHECK(drives!=0);
+    for (int i=0;i<26;++i) {
+        if (!(drives & (1UL << i))) {
+            char args[32];
+            snprintf(args,sizeof(args),"{\"root\":\"%c:\\\\\"}",'A'+i);
+            CHECK(dispatch("open_drive",args)==-2);
+            break;
+        }
+    }
+    if (drives & (1UL << ('C'-'A'))) {
+        CHECK(dispatch("open_drive","{\"root\":\"C:\\\\\"}")==-3);
+        wchar_t *local=Engine_Local(L"请帮我打开 ｃ 盘。");
+        CHECK(local && wcsstr(local,L"已取消"));
+        free(local);
+        local=Engine_Local(L"/打开 C:\\");
+        CHECK(local && wcsstr(local,L"已取消"));
+        free(local);
+    }
     CHECK(dispatch("activate_window","{}")==-2);
     CHECK(dispatch("mouse_click","{\"x\":12.5,\"y\":20}")==-2);
     CHECK(dispatch("mouse_click","{\"x\":12}")==-2);
@@ -42,6 +65,9 @@ int RunChecks(void)
     CHECK(cJSON_GetArraySize(tools)==2);
     cJSON_Delete(tools);
     char *blocked=Engine_ModelCall("type_text","{}");
+    CHECK(blocked && strstr(blocked,"false"));
+    free(blocked);
+    blocked=Engine_ModelCall("open_drive","{\"root\":\"C:\\\\\"}");
     CHECK(blocked && strstr(blocked,"false"));
     free(blocked);
     wchar_t *s=Engine_Local(L"现在几点了？");
