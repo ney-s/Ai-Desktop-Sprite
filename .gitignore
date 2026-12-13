@@ -16,6 +16,7 @@ x86/
 *.exe
 *.dll
 *.lib
+*.exp
 
 # Local configuration and credentials
 .env
