@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "search_source.h"
 
 #define VIEW_W 920
 #define VIEW_H 620
@@ -12,7 +13,10 @@ enum { BTN_NONE, BTN_SEND, BTN_NEW, BTN_PET, BTN_TIME, BTN_CALC, BTN_NOTE, BTN_H
 typedef struct {
     int kind;
     wchar_t *text;
-    int width, height;
+    int width, height, text_height;
+    SearchSource *sources;
+    int source_count;
+    RECT source_rows[SEARCH_SOURCE_LIMIT];
 } Bubble;
 typedef struct {
     Bubble items[MAX_DISPLAY];
@@ -24,6 +28,7 @@ typedef struct {
 extern "C" {
 #endif
 int View_Hit(int x, int y);
+const SearchSource *View_SourceAt(const View *view, int x, int y);
 void View_Chat(HDC dc, View *view);
 void View_Pet(HDC dc, BOOL hint, BOOL busy);
 #ifdef __cplusplus

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
+#include <winhttp.h>
 
 void Chat_Clear(History *h)
 {
@@ -127,6 +129,21 @@ static BOOL append(char *buf, size_t cap, const char *part)
     return TRUE;
 }
 
+BOOL SearchSource_IsWebUrl(const wchar_t *url)
+{
+    if (!url || (_wcsnicmp(url,L"https://",8) && _wcsnicmp(url,L"http://",7)))
+        return FALSE;
+    for (const wchar_t *p = url; *p; ++p)
+        if (iswspace(*p) || iswcntrl(*p) || *p == L'"' || *p == L'\\') return FALSE;
+
+    URL_COMPONENTS parts = {0};
+    parts.dwStructSize = sizeof(parts);
+    parts.dwHostNameLength = (DWORD)-1;
+    return WinHttpCrackUrl(url,0,ICU_REJECT_USERPWD,&parts) &&
+        parts.dwHostNameLength > 0 &&
+        (parts.nScheme == INTERNET_SCHEME_HTTP || parts.nScheme == INTERNET_SCHEME_HTTPS);
+}
+
 static void read_sources(ChatResult *result, const cJSON *annotations)
 {
     const cJSON *annotation;
@@ -134,10 +151,11 @@ static void read_sources(ChatResult *result, const cJSON *annotations)
         if (result->source_count == SEARCH_SOURCE_LIMIT) return;
         const cJSON *citation = cJSON_GetObjectItemCaseSensitive(annotation, "url_citation");
         const char *url = str_field(citation, "url");
-        if (!url || (strncmp(url, "https://", 8) && strncmp(url, "http://", 7)) ||
-            strpbrk(url, " \t\r\n")) continue;
-        wchar_t *wide_url = decode_utf8(url);
-        if (!wide_url) continue;
+        wchar_t *wide_url = url ? decode_utf8(url) : NULL;
+        if (!SearchSource_IsWebUrl(wide_url)) {
+            free(wide_url);
+            continue;
+        }
         BOOL duplicate = FALSE;
         for (int i = 0; i < result->source_count; ++i)
             if (!wcscmp(result->sources[i].url, wide_url)) duplicate = TRUE;
@@ -344,5 +362,11 @@ BOOL Chat_TestStream(void)
         if (!on_chunk(search_reply + i, 1, &s)) return FALSE;
     return s.done && s.has_text && s.count == 0 && s.result.source_count == 1 &&
         !wcscmp(s.result.sources[0].title, L"中文标题") &&
-        !wcscmp(s.result.sources[0].url, L"https://example.com/a");
+        !wcscmp(s.result.sources[0].url, L"https://example.com/a") &&
+        SearchSource_IsWebUrl(L"http://example.com/notes?a=1&b=2") &&
+        !SearchSource_IsWebUrl(L"file:///C:/a") &&
+        !SearchSource_IsWebUrl(L"javascript:alert(1)") &&
+        !SearchSource_IsWebUrl(L"https://someone@example.com/") &&
+        !SearchSource_IsWebUrl(L"https:///") &&
+        !SearchSource_IsWebUrl(L"https://example.com/line\nbreak");
 }

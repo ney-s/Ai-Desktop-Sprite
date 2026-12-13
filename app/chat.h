@@ -6,14 +6,7 @@
 #define CHAT_TOOL (WM_APP + 2)
 #define CHAT_DONE (WM_APP + 3)
 #define MAX_ROUNDS 10
-#define SEARCH_SOURCE_LIMIT 4
-#define SEARCH_URL_SIZE 1024
-#define SEARCH_TITLE_SIZE 160
-
-typedef struct {
-    wchar_t url[SEARCH_URL_SIZE];
-    wchar_t title[SEARCH_TITLE_SIZE];
-} SearchSource;
+#include "search_source.h"
 
 typedef struct {
     wchar_t error[DS_ERROR_SIZE];

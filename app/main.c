@@ -3,6 +3,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <imm.h>
+#include <shellapi.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include <wctype.h>
@@ -20,6 +21,7 @@ static History history;
 static BOOL composing;
 static ULONGLONG hint_until;
 static wchar_t pending[2049];
+static wchar_t pressed_source[SEARCH_URL_SIZE];
 
 static void refresh(void)
 {
@@ -27,13 +29,21 @@ static void refresh(void)
     InvalidateRect(chat,NULL,FALSE);
 }
 
+static void clear_bubble(Bubble *bubble)
+{
+    free(bubble->text);
+    free(bubble->sources);
+    ZeroMemory(bubble,sizeof(*bubble));
+}
+
 static void add(int kind, const wchar_t *text)
 {
     if (view.count==MAX_DISPLAY) {
-        free(view.items[0].text);
+        clear_bubble(&view.items[0]);
         memmove(view.items, view.items+1, (--view.count)*sizeof(Bubble));
     }
     Bubble *b=&view.items[view.count++];
+    ZeroMemory(b,sizeof(*b));
     b->kind=kind;
     b->text=_wcsdup(text);
     b->height=0;
@@ -42,7 +52,7 @@ static void add(int kind, const wchar_t *text)
 
 static void reset_view(void)
 {
-    for (int i=0;i<view.count;++i) free(view.items[i].text);
+    for (int i=0;i<view.count;++i) clear_bubble(&view.items[i]);
     view.count=0;
     Chat_Clear(&history);
     add(BOT,view.has_key ?
@@ -68,11 +78,37 @@ static void to_chat(void)
     refresh();
 }
 
+static wchar_t *copyable_reply(const Bubble *bubble)
+{
+    if (!bubble->text) return NULL;
+    if (!bubble->source_count) return _wcsdup(bubble->text);
+
+    const wchar_t heading[] = L"\r\n\r\n网页来源\r\n";
+    size_t capacity = wcslen(bubble->text) + _countof(heading);
+    for (int i = 0; i < bubble->source_count; ++i) {
+        const SearchSource *source = &bubble->sources[i];
+        capacity += wcslen(source->title) + wcslen(source->url) + 12;
+    }
+    wchar_t *text = malloc(capacity*sizeof(*text));
+    if (!text) return NULL;
+
+    wcscpy_s(text,capacity,bubble->text);
+    wcscat_s(text,capacity,heading);
+    for (int i = 0; i < bubble->source_count; ++i) {
+        const SearchSource *source = &bubble->sources[i];
+        size_t used = wcslen(text);
+        swprintf_s(text+used,capacity-used,L"%d. %ls\r\n%ls\r\n",i+1,
+            *source->title ? source->title : L"网页来源",source->url);
+    }
+    return text;
+}
+
 static void copy_reply(void)
 {
     if (!view.count || view.busy) return;
-    const wchar_t *s=view.items[view.count-1].text;
-    if (!s || !OpenClipboard(chat)) return;
+    wchar_t *s=copyable_reply(&view.items[view.count-1]);
+    if (!s) return;
+    if (!OpenClipboard(chat)) { free(s); return; }
     SIZE_T n=(wcslen(s)+1)*sizeof(wchar_t);
     HGLOBAL block=GlobalAlloc(GMEM_MOVEABLE,n);
     void *dst=block ? GlobalLock(block) : NULL;
@@ -83,6 +119,7 @@ static void copy_reply(void)
     }
     if (block) GlobalFree(block);
     CloseClipboard();
+    free(s);
 }
 
 static void send_text(const wchar_t *shortcut)
@@ -181,20 +218,27 @@ static void append_reply(Bubble *b, const wchar_t *part)
     }
 }
 
-static void append_search_sources(Bubble *bubble, const ChatResult *result)
+static void attach_search_sources(Bubble *bubble, const ChatResult *result)
 {
     if (!result->source_count) {
         append_reply(bubble,L"\n\n这次回复没有附带可核对的网页来源。");
         return;
     }
-    append_reply(bubble,L"\n\n网页来源（可用「复制最近回复」复制网址）");
-    for (int i = 0; i < result->source_count; ++i) {
-        const SearchSource *source = &result->sources[i];
-        wchar_t entry[SEARCH_TITLE_SIZE + SEARCH_URL_SIZE + 16];
-        swprintf_s(entry,_countof(entry),L"\n%d. %ls\n%ls",i + 1,
-            *source->title ? source->title : L"网页来源",source->url);
-        append_reply(bubble,entry);
+    size_t bytes = (size_t)result->source_count*sizeof(SearchSource);
+    bubble->sources = malloc(bytes);
+    if (!bubble->sources) {
+        append_reply(bubble,L"\n\n无法显示网页来源。");
+        return;
     }
+    memcpy(bubble->sources,result->sources,bytes);
+    bubble->source_count = result->source_count;
+    bubble->height = 0;
+}
+
+static BOOL open_source(HWND window, const wchar_t *url)
+{
+    if (!SearchSource_IsWebUrl(url)) return FALSE;
+    return (INT_PTR)ShellExecuteW(window,L"open",url,NULL,NULL,SW_SHOWNORMAL)>32;
 }
 
 static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
@@ -215,9 +259,33 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     case WM_MOUSEWHEEL:
         scroll_by(GET_WHEEL_DELTA_WPARAM(w)*3/4);
         return 0;
-    case WM_LBUTTONUP:
+    case WM_LBUTTONDOWN: {
+        UpdateWindow(hwnd);
+        const SearchSource *source = View_SourceAt(&view,GET_X_LPARAM(l),GET_Y_LPARAM(l));
+        if (source) {
+            wcscpy_s(pressed_source,_countof(pressed_source),source->url);
+            SetCapture(hwnd);
+        }
+        return 0;
+    }
+    case WM_CAPTURECHANGED:
+        pressed_source[0]=0;
+        return 0;
+    case WM_LBUTTONUP: {
+        if (*pressed_source) {
+            UpdateWindow(hwnd);
+            const SearchSource *source = View_SourceAt(&view,GET_X_LPARAM(l),GET_Y_LPARAM(l));
+            BOOL clicked = source && !wcscmp(source->url,pressed_source);
+            ReleaseCapture();
+            pressed_source[0]=0;
+            if (clicked && !open_source(hwnd,source->url))
+                MessageBoxW(hwnd,L"无法打开来源。可以复制最近回复，再手动打开网址。",
+                    L"打开网页来源",MB_OK|MB_ICONINFORMATION);
+            return 0;
+        }
         handle_button(View_Hit(GET_X_LPARAM(l),GET_Y_LPARAM(l)));
         return 0;
+    }
     case WM_MOUSEMOVE: {
         int hit=View_Hit(GET_X_LPARAM(l),GET_Y_LPARAM(l));
         if (hit>=BTN_STUDY && (view.count!=1 || !view.has_key)) hit=BTN_NONE;
@@ -227,7 +295,8 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             view.hover=hit;
             refresh();
         }
-        if (hit) SetCursor(LoadCursorW(NULL,IDC_HAND));
+        const SearchSource *source = View_SourceAt(&view,GET_X_LPARAM(l),GET_Y_LPARAM(l));
+        if (hit || source) SetCursor(LoadCursorW(NULL,IDC_HAND));
         return 0;
     }
     case WM_MOUSELEAVE: view.hover=0; refresh(); return 0;
@@ -255,7 +324,7 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         wchar_t *shown=line ? decode_utf8(line) : NULL;
         if (shown) {
             Bubble *b=&view.items[view.count-1];
-            if (b->text && !*b->text) { free(b->text); --view.count; }
+            if (b->text && !*b->text) { clear_bubble(b); --view.count; }
             add(LOCAL_MSG,shown);
             add(BOT,L"");
             free(shown);
@@ -270,7 +339,7 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             const ChatResult *result = (const ChatResult *)l;
             if (w && last->text && *last->text) {
                 Chat_Remember(&history,pending,last->text);
-                if (result && result->web_search) append_search_sources(last,result);
+                if (result && result->web_search) attach_search_sources(last,result);
             } else {
                 if (last->text && *last->text) append_reply(last,L"\n\n");
                 last->kind=ERROR_MSG;
@@ -395,6 +464,33 @@ static BOOL create_windows(HINSTANCE instance, BOOL test_mode)
     return TRUE;
 }
 
+static BOOL check_source_rows(void)
+{
+    for (int i = 0; i < 12; ++i) add(BOT,L"历史消息");
+    add(BOT,L"这里是搜索回复。");
+    ChatResult result = {0};
+    result.source_count = 1;
+    wcscpy_s(result.sources[0].title,SEARCH_TITLE_SIZE,L"Microsoft Learn 文档");
+    wcscpy_s(result.sources[0].url,SEARCH_URL_SIZE,L"https://learn.microsoft.com/");
+    Bubble *reply = &view.items[view.count-1];
+    attach_search_sources(reply,&result);
+    refresh();
+    UpdateWindow(chat);
+
+    RECT link = reply->source_rows[0];
+    const SearchSource *hit = View_SourceAt(&view,link.left+10,link.top+4);
+    if (!hit || wcscmp(hit->url,result.sources[0].url)) return FALSE;
+    wchar_t *copy = copyable_reply(reply);
+    BOOL copied = copy && wcsstr(copy,result.sources[0].title) && wcsstr(copy,result.sources[0].url);
+    free(copy);
+    if (!copied) return FALSE;
+
+    scroll_by(1000);
+    UpdateWindow(chat);
+    if (!IsRectEmpty(&reply->source_rows[0])) return FALSE;
+    return View_SourceAt(&view,link.left+10,link.top+4) == NULL;
+}
+
 /* 冒烟测试与正常输入使用同一套窗口消息和网络接口。 */
 static int check_ui(BOOL online, BOOL search)
 {
@@ -426,13 +522,19 @@ static int check_ui(BOOL online, BOOL search)
     Bubble *last=&view.items[view.count-1];
     if (online && (!history.count || !last->text || last->kind!=BOT || !*last->text)) return 16;
     if (!online && (last->kind!=LOCAL_MSG || !wcsstr(last->text,L"当前时间"))) return 17;
-    if (search && !wcsstr(last->text,L"https://learn.microsoft.com/")) return 21;
+    if (search) {
+        BOOL found = FALSE;
+        for (int i = 0; i < last->source_count; ++i)
+            if (wcsstr(last->sources[i].url,L"https://learn.microsoft.com/")) found = TRUE;
+        if (!found) return 21;
+    }
     SendMessageW(chat,WM_LBUTTONUP,0,MAKELPARAM(712,35));
     UpdateWindow(pet);
     if (!IsWindowVisible(pet) || IsWindowVisible(chat)) return 18;
     SendMessageW(pet,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(100,100));
     SendMessageW(pet,WM_LBUTTONUP,0,MAKELPARAM(100,100));
     if (!IsWindowVisible(chat) || IsWindowVisible(pet)) return 19;
+    if (!online && !check_source_rows()) return 22;
     return 0;
 }
 
@@ -478,6 +580,6 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE prev,PWSTR args,int show)
     DestroyWindow(pet);
     DeleteObject(input_font);
     Chat_Clear(&history);
-    for (int i=0;i<view.count;++i) free(view.items[i].text);
+    for (int i=0;i<view.count;++i) clear_bubble(&view.items[i]);
     return 0;
 }

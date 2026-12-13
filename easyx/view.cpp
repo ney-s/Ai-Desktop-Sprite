@@ -25,6 +25,17 @@ int View_Hit(int x, int y)
     return BTN_NONE;
 }
 
+const SearchSource *View_SourceAt(const View *v, int x, int y)
+{
+    POINT point = {x,y};
+    for (int i = 0; i < v->count; ++i) {
+        const Bubble *bubble = &v->items[i];
+        for (int j = 0; j < bubble->source_count; ++j)
+            if (PtInRect(&bubble->source_rows[j],point)) return &bubble->sources[j];
+    }
+    return nullptr;
+}
+
 static void box(int x,int y,int w,int h,int r,COLORREF c)
 {
     setfillcolor(c);
@@ -246,7 +257,7 @@ static void sidebar(const View *v)
 }
 
 /* 按像素宽度分行，长英文和 UTF-16 代理对也能正常显示。 */
-static int layout(HDC dc, Bubble *b, int x, int y, bool draw)
+static void layout_text(HDC dc, Bubble *b, int x, int y, bool draw)
 {
     const wchar_t *p=b->text && b->text[0] ? b->text : L"正在思考…";
     int rows=0, widest=0;
@@ -270,9 +281,35 @@ static int layout(HDC dc, Bubble *b, int x, int y, bool draw)
         if (*p==L'\r') ++p;
         if (*p==L'\n') ++p;
     }
-    b->width=widest+32;
-    b->height=rows*26+19;
-    return b->height;
+    if (!draw) {
+        b->width=widest+32;
+        b->text_height=rows*26+19;
+    }
+}
+
+static const int source_row_height = 31;
+static const int source_heading_height = 27;
+static const RECT chat_clip = {230,72,912,481};
+
+static void draw_sources(HDC dc, Bubble *b, int left, int top)
+{
+    SetTextColor(dc,muted);
+    TextOutW(dc,left+16,top,L"网页来源",4);
+    for (int i = 0; i < b->source_count; ++i) {
+        const SearchSource *source = &b->sources[i];
+        int y = top + source_heading_height + i*source_row_height;
+        RECT row = {left+13,y,left+b->width-13,y+source_row_height-3};
+        if (!IntersectRect(&b->source_rows[i],&row,&chat_clip)) continue;
+        box(row.left,row.top,row.right-row.left,row.bottom-row.top,6,RGB(235,241,254));
+        SetTextColor(dc,blue);
+        RECT title_bounds = {row.left+8,row.top,row.right-28,row.bottom};
+        wchar_t title[SEARCH_TITLE_SIZE+8];
+        swprintf_s(title,_countof(title),L"%d. %ls",i+1,
+            *source->title ? source->title : L"打开来源网页");
+        DrawTextW(dc,title,-1,&title_bounds,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+        RECT arrow_bounds = {row.right-26,row.top,row.right-2,row.bottom};
+        DrawTextW(dc,L"↗",1,&arrow_bounds,DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+    }
 }
 
 static void messages(HDC dc, View *v)
@@ -282,14 +319,22 @@ static void messages(HDC dc, View *v)
     int total=0;
     for(int i=0;i<v->count;++i) {
         Bubble *b=&v->items[i];
-        if (!b->height) layout(dc,b,0,0,false);
+        ZeroMemory(b->source_rows,sizeof(b->source_rows));
+        if (!b->height) {
+            layout_text(dc,b,0,0,false);
+            b->height=b->text_height;
+            if (b->source_count) {
+                b->width=max(420,b->width);
+                b->height+=source_heading_height+b->source_count*source_row_height+9;
+            }
+        }
         total+=b->height+15;
     }
     int over=max(0,total-area);
     v->scroll=min(max(0,v->scroll),over);
     int y=84-over+v->scroll;
     int state=SaveDC(dc);
-    IntersectClipRect(dc,230,72,912,481);
+    IntersectClipRect(dc,chat_clip.left,chat_clip.top,chat_clip.right,chat_clip.bottom);
     for(int i=0;i<v->count;++i) {
         Bubble *b=&v->items[i];
         bool user=b->kind==USER_MSG, error=b->kind==ERROR_MSG, local=b->kind==LOCAL_MSG;
@@ -301,7 +346,8 @@ static void messages(HDC dc, View *v)
             box(x,y,b->width,b->height,14,bg);
             SetTextColor(dc,fg);
             SetBkMode(dc,TRANSPARENT);
-            layout(dc,b,x+16,y+11,true);
+            layout_text(dc,b,x+16,y+11,true);
+            if (b->source_count) draw_sources(dc,b,x,y+b->text_height);
         }
         y+=b->height+15;
     }
