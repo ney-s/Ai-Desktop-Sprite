@@ -13,8 +13,8 @@
 #include "engine.h"
 #include "core/security.h"
 
-#define CHAT_CLASS L"AISprite.Chat.v1"
-#define PET_CLASS L"AISprite.Pet.v1"
+#define CHAT_CLASS L"AISprite.Chat.v14"
+#define PET_CLASS L"AISprite.Pet.v14"
 static HWND chat, pet, edit;
 static HFONT input_font;
 static View view;
@@ -174,7 +174,7 @@ static void reset_view(void)
     Chat_Clear(&history);
     add(BOT,view.has_key ?
         L"你好，我是小蓝！\n想聊点什么？也可以试试左边的本机工具。" :
-        L"你好，我是小蓝！现在可以使用左边的本机工具。\n要和我聊天，请设置环境变量 DEEPSEEK_API_KEY，然后重新启动。");
+        L"你好，我是小蓝！可以直接发送「打开微信」等本机命令。\n使用 AI 对话、联网搜索或语音时，请先设置 DEEPSEEK_API_KEY。");
     refresh();
 }
 
@@ -258,7 +258,7 @@ static void send_text(const wchar_t *shortcut)
     add(USER_MSG,p);
     view.busy=TRUE;
     refresh();
-    wchar_t *local=Engine_Local(p);
+    wchar_t *local=Engine_Local(p,shortcut==NULL);
     if (local) {
         add(LOCAL_MSG,local);
         free(local);
@@ -599,7 +599,7 @@ static BOOL create_windows(HINSTANCE instance, BOOL test_mode)
     AdjustWindowRect(&r,style,FALSE);
     int width=r.right-r.left, height=r.bottom-r.top;
     SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-    chat=CreateWindowW(chat_class,L"AI 桌面精灵 · 小蓝",style,
+    chat=CreateWindowW(chat_class,L"AI 桌面精灵 · 小蓝 1.4",style,
         max(work.left,(work.left+work.right-width)/2),max(work.top,(work.top+work.bottom-height)/2),
         width,height,NULL,NULL,instance,NULL);
     if (!chat) return FALSE;

@@ -7,6 +7,7 @@
 #include "engine.h"
 #include "core/security.h"
 #include "view.h"
+#include "actions/start_apps.h"
 
 static int dispatch(const char *name,const char *json)
 {
@@ -48,10 +49,10 @@ int RunChecks(void)
     }
     if (drives & (1UL << ('C'-'A'))) {
         CHECK(dispatch("open_drive","{\"root\":\"C:\\\\\"}")==-3);
-        wchar_t *local=Engine_Local(L"请帮我打开 ｃ 盘。");
+        wchar_t *local=Engine_Local(L"请帮我打开 ｃ 盘。",TRUE);
         CHECK(local && wcsstr(local,L"已取消"));
         free(local);
-        local=Engine_Local(L"/打开 C:\\");
+        local=Engine_Local(L"/打开 C:\\",TRUE);
         CHECK(local && wcsstr(local,L"已取消"));
         free(local);
     }
@@ -71,13 +72,30 @@ int RunChecks(void)
     blocked=Engine_ModelCall("open_drive","{\"root\":\"C:\\\\\"}");
     CHECK(blocked && strstr(blocked,"false"));
     free(blocked);
-    wchar_t *s=Engine_Local(L"现在几点了？");
+    blocked=Engine_ModelCall("open_app","{\"app\":\"微信\"}");
+    CHECK(blocked && strstr(blocked,"blocked"));
+    free(blocked);
+    blocked=Engine_ModelCall("open_app","{\"app\":\"任务管理器\"}");
+    CHECK(blocked && strstr(blocked,"blocked"));
+    free(blocked);
+    blocked=Engine_ModelCall("open_app","{\"app\":\"控制面板\"}");
+    CHECK(blocked && strstr(blocked,"blocked"));
+    free(blocked);
+    wchar_t *s=Engine_Local(L"现在几点了？",TRUE);
     CHECK(s && wcsstr(s,L"当前时间"));
     free(s);
-    s=Engine_Local(L"/删除 ..\\outside.txt");
+    s=Engine_Local(L"/删除 ..\\outside.txt",TRUE);
     CHECK(s && wcsstr(s,L"仅支持"));
     free(s);
-    CHECK(!Engine_Local(L"你好"));
+    CHECK(!Engine_Local(L"你好",TRUE));
+    CHECK(!Engine_Local(L"微信是做什么的？",TRUE));
+    s=Engine_Local(L"打开计算器",FALSE);
+    CHECK(s && wcsstr(s,L"已取消"));
+    free(s);
+    s=Engine_Local(L"请帮我启动 小蓝测试用不存在的应用。",TRUE);
+    CHECK(s && wcsstr(s,L"开始菜单中找不到"));
+    free(s);
+    CHECK(StartApps_Test());
     char *bytes=encode_utf8(L"中英 Test 123");
     wchar_t *back=bytes ? decode_utf8(bytes) : NULL;
     CHECK(back && !wcscmp(back,L"中英 Test 123"));

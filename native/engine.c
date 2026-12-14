@@ -4,6 +4,8 @@
 #include <wchar.h>
 #include "engine.h"
 #include "actions/file.h"
+#include "actions/system.h"
+#include "actions/start_apps.h"
 #include "deepseek_client.h"
 
 static BOOL model_allowed(const char *name)
@@ -41,17 +43,22 @@ char *Engine_ModelCall(const char *name, const char *arguments)
     return out ? out : _strdup("{\"ok\":false,\"result\":\"拒绝调用，工具或参数无效。\"}");
 }
 
-static wchar_t *invoke(const char *name, cJSON *args)
+static wchar_t *read_result(char *out)
 {
-    char *out = NULL;
-    Action_Dispatch(name, args, &out);
-    cJSON_Delete(args);
     cJSON *response = out ? cJSON_Parse(out) : NULL;
     const char *result = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(response, "result"));
     wchar_t *text = decode_utf8(result ? result : "本机操作失败。");
     cJSON_Delete(response);
     free(out);
     return text;
+}
+
+static wchar_t *invoke(const char *name, cJSON *args)
+{
+    char *out = NULL;
+    Action_Dispatch(name, args, &out);
+    cJSON_Delete(args);
+    return read_result(out);
 }
 
 static void add_text(cJSON *object, const char *key, const wchar_t *text)
@@ -75,12 +82,12 @@ static wchar_t drive_letter(wchar_t ch)
     return ch >= L'A' && ch <= L'Z' ? ch : 0;
 }
 
-static wchar_t *open_target(const wchar_t *target)
+static wchar_t *open_target(const wchar_t *target, BOOL direct_apps)
 {
     size_t length = wcslen(target);
     while (length && wcschr(L"。！.! \t　",target[length-1])) --length;
     if (!length || length >= 64)
-        return _wcsdup(L"请输入应用名或盘符，例如「打开计算器」或「打开 C 盘」。");
+        return _wcsdup(L"请输入应用名或盘符，例如「打开微信」或「打开 C 盘」。");
 
     wchar_t name[64];
     wcsncpy_s(name,_countof(name),target,length);
@@ -99,19 +106,36 @@ static wchar_t *open_target(const wchar_t *target)
         if (*suffix == L':' || *suffix == L'：' || *suffix == L'盘')
             return _wcsdup(L"只支持打开盘符根目录，例如「打开 C 盘」。");
     }
+    wchar_t result[START_APP_RESULT_SIZE];
+    if (direct_apps && StartApps_Open(name,result)) return _wcsdup(result);
     cJSON *args = cJSON_CreateObject();
     add_text(args,"app",name);
+    if (direct_apps) {
+        const char *app=cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(args,"app"));
+        if (!System_IsAllowed(app)) {
+            cJSON_Delete(args);
+            swprintf_s(result,_countof(result),
+                L"开始菜单中找不到「%ls」。请确认已安装，并输入开始菜单中的完整名称。",name);
+            return _wcsdup(result);
+        }
+        char *out=NULL;
+        Act_OpenApp(args,&out);
+        cJSON_Delete(args);
+        return read_result(out);
+    }
     return invoke("open_app",args);
 }
 
-wchar_t *Engine_Local(const wchar_t *input)
+wchar_t *Engine_Local(const wchar_t *input, BOOL direct_apps)
 {
     if (!wcscmp(input, L"/帮助") || !wcscmp(input, L"/工具")) {
         return _wcsdup(L"本机命令（不会发给模型）\n"
-            L"/时间    /打开 计算器    /打开 记事本\n"
+            L"/时间    打开微信    /打开 Google Chrome\n"
+            L"打开任务管理器    打开控制面板\n"
             L"/打开 C 盘    /打开 D 盘\n"
             L"/切换 记事本    /输入 记事本|你好，小蓝\n"
             L"/点击 500 300    /沙箱    /删除 示例.txt\n"
+            L"发送「打开 应用名」可直接启动开始菜单中的应用。打开盘符需要确认。\n"
             L"输入前请先把光标放在目标编辑区，窗口标题请尽量写完整。"
             L"删除仅限沙箱根目录的单个文件。");
     }
@@ -128,7 +152,7 @@ wchar_t *Engine_Local(const wchar_t *input)
     if (!wcsncmp(p, L"帮我", 2)) p = skip_space(p+2);
     if (!wcsncmp(p, L"打开", 2) || !wcsncmp(p, L"启动", 2) ||
         !wcsncmp(p, L"/打开", 3))
-        return open_target(skip_space(p + (*p == L'/' ? 3 : 2)));
+        return open_target(skip_space(p + (*p == L'/' ? 3 : 2)),direct_apps);
     if (*input != L'/') return NULL;
     if (!wcsncmp(input, L"/切换 ", 4)) {
         cJSON *args = cJSON_CreateObject();
