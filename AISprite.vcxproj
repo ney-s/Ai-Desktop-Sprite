@@ -48,6 +48,7 @@
   <ItemGroup>
     <ClCompile Include="app\main.c" />
     <ClCompile Include="app\chat.c" />
+    <ClCompile Include="app\voice.c" />
     <ClCompile Include="app\ai\deepseek_client.c" />
     <ClCompile Include="app\ai\cJSON.c" />
     <ClCompile Include="native\engine.c" />

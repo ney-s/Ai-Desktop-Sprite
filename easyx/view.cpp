@@ -13,10 +13,11 @@ static const COLORREF white = RGB(255,255,255), edge = RGB(216,226,244);
 static const RECT buttons[BTN_COUNT] = {
     {0,0,0,0}, {806,510,882,562}, {781,17,894,52}, {654,17,769,52},
     {20,332,198,376}, {20,384,198,428}, {20,436,198,480}, {20,488,198,532},
-    {751,581,899,610}, {527,17,643,52}, {248,382,559,440}, {573,382,884,440}
+    {751,581,899,610}, {527,17,643,52}, {700,510,794,562},
+    {615,581,744,610}, {248,382,559,440}, {573,382,884,440}
 };
 static const wchar_t *labels[] = {L"",L"发送",L"新对话",L"桌宠模式",
-    L"查看时间",L"打开计算器",L"打开记事本",L"更多指令",L"复制最近回复",L"联网搜索"};
+    L"查看时间",L"打开计算器",L"打开记事本",L"更多指令",L"复制最近回复",L"联网搜索",L"语音输入",L"自动播报"};
 
 int View_Hit(int x, int y)
 {
@@ -205,13 +206,15 @@ static void DrawIdleSprite(ULONGLONG elapsed_ms)
 
 static void draw_buttons(const View *v)
 {
-    for (int i=1; i<=BTN_SEARCH; ++i) {
+    for (int i=1; i<=BTN_AUTOPLAY; ++i) {
         const RECT &r = buttons[i];
         int x = r.left, y = r.top, w=r.right-x, h=r.bottom-y;
         bool hot=v->hover==i, disabled=v->busy && i!=BTN_PET;
         COLORREF color = disabled ? RGB(140,153,176) : ink;
         const wchar_t *s=labels[i];
         if (i==BTN_SEND) {
+            disabled = disabled || v->voice_phase==VOICE_RECORDING ||
+                v->voice_phase==VOICE_FINISHING || v->voice_phase==VOICE_ASR;
             box(x,y,w,h,13,disabled ? RGB(139,161,218) : hot ? RGB(35,68,189) : blue);
             color=white;
             if (disabled) s=L"等待中";
@@ -221,6 +224,22 @@ static void draw_buttons(const View *v)
             s = enabled ? L"联网搜索 · 开" : L"联网搜索 · 关";
             box(x,y,w,h,10,enabled ? blue : hot && !disabled ? RGB(216,229,255) : RGB(233,240,254));
             color = enabled ? white : disabled ? muted : blue;
+        } else if (i==BTN_VOICE) {
+            bool recording = v->voice_phase==VOICE_RECORDING;
+            bool playing = v->voice_phase==VOICE_PLAYING || v->voice_phase==VOICE_TTS;
+            bool cancel = v->voice_phase==VOICE_ASR || v->voice_phase==VOICE_FINISHING;
+            bool stopping = v->voice_phase==VOICE_STOPPING;
+            s = recording ? L"说完" : playing ? L"停止播报" :
+                cancel ? L"取消识别" : stopping ? L"正在停止" : L"语音输入";
+            disabled = stopping || (v->busy && !playing);
+            box(x,y,w,h,12,recording ? RGB(168,52,60) :
+                hot && !disabled ? RGB(216,229,255) : RGB(233,240,254));
+            color = recording ? white : disabled ? muted : blue;
+        } else if (i==BTN_AUTOPLAY) {
+            s = v->autoplay ? L"自动播报 · 开" : L"自动播报 · 关";
+            box(x,y,w,h,8,v->autoplay ? RGB(222,234,255) :
+                hot ? RGB(227,236,252) : RGB(239,244,253));
+            color = v->autoplay ? blue : muted;
         } else if (i==BTN_COPY) {
             color=hot ? blue : muted;
         } else if (i>=BTN_TIME) {
@@ -233,7 +252,7 @@ static void draw_buttons(const View *v)
             box(x,y,w,h,10,hot ? RGB(216,229,255) : RGB(233,240,254));
             color=disabled ? muted : blue;
         }
-        font(i==BTN_COPY ? 15:17,color,500);
+        font(i==BTN_COPY || i==BTN_AUTOPLAY ? 15:17,color,500);
         outtextxy(x+(w-textwidth(s))/2,y+(h-textheight(s))/2,s);
     }
 }
@@ -386,7 +405,11 @@ void View_Chat(HDC dc, View *v)
     }
     box(245,493,653,85,17,v->focused ? blue : edge);
     box(247,495,649,81,15,white);
-    label(249,589,L"Enter 发送   ·   Shift + Enter 换行   ·   滚轮查看历史",15,muted);
+    font(15,muted);
+    RECT input_hint = {249,581,608,616};
+    const wchar_t *hint = *v->voice_hint ? v->voice_hint : L"Enter 发送  ·  Shift + Enter 换行";
+    UINT hint_style = *v->voice_hint ? DT_WORDBREAK|DT_EDITCONTROL : DT_VCENTER|DT_SINGLELINE;
+    DrawTextW(src,hint,-1,&input_hint,hint_style|DT_END_ELLIPSIS|DT_NOPREFIX);
     draw_buttons(v);
     BitBlt(dc,0,0,VIEW_W,VIEW_H,src,0,0,SRCCOPY);
     SetWorkingImage(NULL);

@@ -3,6 +3,7 @@
 #include <string.h>
 #include <wchar.h>
 #include "chat.h"
+#include "voice.h"
 #include "engine.h"
 #include "core/security.h"
 #include "view.h"
@@ -82,6 +83,8 @@ int RunChecks(void)
     CHECK(back && !wcscmp(back,L"中英 Test 123"));
     free(bytes); free(back);
     CHECK(Chat_TestStream());
+    CHECK(Voice_Test());
+    CHECK(deepseek_test_voice());
     History h={0};
     for (int i=0;i<12;++i) Chat_Remember(&h,i<2?L"旧":L"新",L"答");
     CHECK(h.count==10 && !wcscmp(h.user[0],L"新"));

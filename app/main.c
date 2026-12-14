@@ -8,6 +8,7 @@
 #include <wchar.h>
 #include <wctype.h>
 #include "chat.h"
+#include "voice.h"
 #include "view.h"
 #include "engine.h"
 #include "core/security.h"
@@ -22,11 +23,126 @@ static BOOL composing;
 static ULONGLONG hint_until;
 static wchar_t pending[2049];
 static wchar_t pressed_source[SEARCH_URL_SIZE];
+static VoiceTask *voice_task;
+static VoicePlayer *voice_player;
+static BOOL suppress_reply_voice;
 
 static void refresh(void)
 {
     view.rounds=history.count;
     InvalidateRect(chat,NULL,FALSE);
+}
+
+static BOOL recording_input(void)
+{
+    return view.voice_phase==VOICE_RECORDING || view.voice_phase==VOICE_FINISHING ||
+        view.voice_phase==VOICE_ASR;
+}
+
+static void voice_status(VoicePhase phase, const wchar_t *hint)
+{
+    BOOL was_recording = recording_input();
+    view.voice_phase = phase;
+    wcsncpy_s(view.voice_hint,_countof(view.voice_hint),hint ? hint : L"",_TRUNCATE);
+    if (edit && was_recording != recording_input())
+        SendMessageW(edit,EM_SETREADONLY,recording_input(),0);
+    refresh();
+}
+
+static void stop_voice(void)
+{
+    Voice_StopPlayback(voice_player);
+    voice_player=NULL;
+    if (voice_task) {
+        Voice_Cancel(voice_task);
+        if (view.voice_phase==VOICE_RECORDING || view.voice_phase==VOICE_FINISHING ||
+            view.voice_phase==VOICE_STOPPING) {
+            voice_status(VOICE_STOPPING,L"正在关闭麦克风…");
+            return;
+        }
+        voice_task=NULL;
+    }
+    voice_status(VOICE_IDLE,NULL);
+}
+
+static void press_voice_button(void)
+{
+    switch (view.voice_phase) {
+    case VOICE_RECORDING:
+        Voice_FinishRecording(voice_task);
+        voice_status(VOICE_FINISHING,L"正在准备上传录音…");
+        return;
+    case VOICE_FINISHING:
+    case VOICE_ASR:
+    case VOICE_TTS:
+    case VOICE_PLAYING:
+        stop_voice();
+        if (view.voice_phase==VOICE_IDLE) voice_status(VOICE_IDLE,L"语音已停止。");
+        return;
+    case VOICE_STOPPING:
+        return;
+    default:
+        break;
+    }
+    if (view.busy || composing) return;
+    if (!view.has_key) {
+        voice_status(VOICE_IDLE,L"语音需要 DEEPSEEK_API_KEY。");
+        return;
+    }
+    voice_task=Voice_Record(chat);
+    if (voice_task) voice_status(VOICE_RECORDING,L"录音中 · 点「说完」或满 30 秒后上传 · Esc 取消");
+    else voice_status(VOICE_IDLE,L"无法启动录音，请重试。");
+}
+
+static void add_transcript(const wchar_t *text)
+{
+    wchar_t draft[2049];
+    size_t existing=(size_t)GetWindowTextW(edit,draft,_countof(draft));
+    size_t available=2048-existing;
+    size_t gap=existing && !iswspace(draft[existing-1]) ? 1u : 0u;
+    if (available <= gap) {
+        voice_status(VOICE_IDLE,L"输入框已满，原有草稿已保留。");
+        return;
+    }
+
+    size_t length=wcslen(text), fit=min(length,available-gap);
+    if (fit && fit<length && IS_HIGH_SURROGATE(text[fit-1])) --fit;
+    if (!fit) {
+        voice_status(VOICE_IDLE,L"草稿没有足够空间，原有内容已保留。");
+        return;
+    }
+    if (gap) draft[existing++]=L' ';
+    memcpy(draft+existing,text,fit*sizeof(*text));
+    draft[existing+fit]=0;
+    SetWindowTextW(edit,draft);
+    SendMessageW(edit,EM_SETSEL,(WPARAM)(existing+fit),(LPARAM)(existing+fit));
+    SendMessageW(edit,EM_SCROLLCARET,0,0);
+    if (IsWindowVisible(chat) && GetForegroundWindow()==chat) SetFocus(edit);
+    voice_status(VOICE_IDLE,fit<length ? L"输入框已满，插入了部分识别内容。" :
+        L"识别完成 · 检查文字后按 Enter 发送");
+}
+
+static void finish_voice(VoiceTask *task, VoiceResult *result)
+{
+    if (task!=voice_task) return;
+    voice_task=NULL;
+    if (view.voice_phase==VOICE_STOPPING) {
+        voice_status(VOICE_IDLE,L"录音已取消。");
+        return;
+    }
+    if (result->transcript) {
+        voice_status(VOICE_IDLE,NULL);
+        add_transcript(result->transcript);
+    } else if (result->pcm) {
+        voice_player=Voice_Play(result->pcm,result->pcm_size,result->error);
+        if (voice_player) {
+            result->pcm=NULL;
+            voice_status(VOICE_PLAYING,result->shortened ? L"播报中 · 只读前 5000 字符" :
+                L"播报中 · 可点击「停止播报」");
+        } else voice_status(VOICE_IDLE,result->error);
+    } else {
+        voice_status(VOICE_IDLE,*result->error ? result->error : L"语音操作未完成，请重试。");
+    }
 }
 
 static void clear_bubble(Bubble *bubble)
@@ -52,6 +168,7 @@ static void add(int kind, const wchar_t *text)
 
 static void reset_view(void)
 {
+    stop_voice();
     for (int i=0;i<view.count;++i) clear_bubble(&view.items[i]);
     view.count=0;
     Chat_Clear(&history);
@@ -63,6 +180,8 @@ static void reset_view(void)
 
 static void to_pet(void)
 {
+    stop_voice();
+    suppress_reply_voice=TRUE;
     hint_until=GetTickCount64()+5500;
     ShowWindow(chat,SW_HIDE);
     ShowWindow(pet,SW_SHOWNOACTIVATE);
@@ -124,7 +243,7 @@ static void copy_reply(void)
 
 static void send_text(const wchar_t *shortcut)
 {
-    if (view.busy || composing) return;
+    if (view.busy || composing || recording_input()) return;
     wchar_t raw[2049];
     if (shortcut) wcscpy_s(raw,_countof(raw),shortcut);
     else GetWindowTextW(edit,raw,_countof(raw));
@@ -133,6 +252,8 @@ static void send_text(const wchar_t *shortcut)
     size_t n=wcslen(p);
     while (n && iswspace(p[n-1])) p[--n]=0;
     if (!n) { SetFocus(edit); return; }
+    stop_voice();
+    suppress_reply_voice=FALSE;
     if (!shortcut) SetWindowTextW(edit,L"");
     add(USER_MSG,p);
     view.busy=TRUE;
@@ -159,6 +280,14 @@ static void send_text(const wchar_t *shortcut)
 static void handle_button(int button)
 {
     if (button==BTN_PET) { to_pet(); return; }
+    if (button==BTN_VOICE) { press_voice_button(); return; }
+    if (button==BTN_AUTOPLAY) {
+        view.autoplay=!view.autoplay;
+        if (!view.autoplay && (view.voice_phase==VOICE_TTS || view.voice_phase==VOICE_PLAYING))
+            stop_voice();
+        refresh();
+        return;
+    }
     if (view.busy) return;
     switch (button) {
     case BTN_STUDY:
@@ -181,6 +310,7 @@ static void handle_button(int button)
         }
         break;
     case BTN_NEW:
+        stop_voice();
         if (view.count<=1 || MessageBoxW(chat,L"清空本次对话和模型记忆？",L"开始新对话",
                 MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES) reset_view();
         break;
@@ -252,6 +382,10 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         return 0;
     }
     case WM_ERASEBKGND: return 1;
+    case WM_CTLCOLORSTATIC:
+        if ((HWND)l!=edit) break;
+        /* Read-only edit controls use WM_CTLCOLORSTATIC. */
+        __fallthrough;
     case WM_CTLCOLOREDIT:
         SetTextColor((HDC)w,RGB(28,45,76));
         SetBkColor((HDC)w,RGB(255,255,255));
@@ -302,11 +436,23 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     case WM_MOUSELEAVE: view.hover=0; refresh(); return 0;
     case WM_SETFOCUS: if (edit) SetFocus(edit); return 0;
     case WM_TIMER:
+        if (voice_player && Voice_PlaybackFinished(voice_player)) {
+            Voice_StopPlayback(voice_player);
+            voice_player=NULL;
+            voice_status(VOICE_IDLE,NULL);
+        }
         if (IsWindowVisible(pet)) InvalidateRect(pet,NULL,FALSE);
         else if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
             RECT avatar={0,65,218,285};
             InvalidateRect(hwnd,&avatar,FALSE);
         }
+        return 0;
+    case VOICE_RECOGNIZING:
+        if ((VoiceTask *)w==voice_task && view.voice_phase!=VOICE_STOPPING)
+            voice_status(VOICE_ASR,L"识别中 · Esc 取消");
+        return 0;
+    case VOICE_DONE:
+        finish_voice((VoiceTask *)w,(VoiceResult *)l);
         return 0;
     case CHAT_PART:
         if (view.busy && view.count && l) {
@@ -339,6 +485,11 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             const ChatResult *result = (const ChatResult *)l;
             if (w && last->text && *last->text) {
                 Chat_Remember(&history,pending,last->text);
+                if (view.autoplay && !suppress_reply_voice && IsWindowVisible(hwnd)) {
+                    voice_task=Voice_Synthesize(hwnd,last->text);
+                    if (voice_task) voice_status(VOICE_TTS,L"正在生成播报…");
+                    else voice_status(VOICE_IDLE,L"无法启动语音播报。");
+                }
                 if (result && result->web_search) attach_search_sources(last,result);
             } else {
                 if (last->text && *last->text) append_reply(last,L"\n\n");
@@ -350,7 +501,11 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             refresh();
         }
         return 0;
-    case WM_CLOSE: DestroyWindow(hwnd); return 0;
+    case WM_CLOSE:
+        stop_voice();
+        voice_task=NULL;
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd,msg,w,l);
@@ -453,7 +608,7 @@ static BOOL create_windows(HINSTANCE instance, BOOL test_mode)
     if (!pet || !SetLayeredWindowAttributes(pet,PET_KEY,0,LWA_COLORKEY)) return FALSE;
     reset_pet(pet);
     edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_MULTILINE|
-        ES_AUTOVSCROLL|ES_WANTRETURN,264,511,525,53,chat,(HMENU)100,instance,NULL);
+        ES_AUTOVSCROLL|ES_WANTRETURN,264,511,422,53,chat,(HMENU)100,instance,NULL);
     if (!edit || !SetWindowSubclass(edit,edit_proc,1,0)) return FALSE;
     input_font=CreateFontW(-18,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
@@ -489,6 +644,40 @@ static BOOL check_source_rows(void)
     UpdateWindow(chat);
     if (!IsRectEmpty(&reply->source_rows[0])) return FALSE;
     return View_SourceAt(&view,link.left+10,link.top+4) == NULL;
+}
+
+static BOOL check_transcript_draft(void)
+{
+    VoiceResult result = {0};
+    wchar_t transcript[] = L"打开 C 盘";
+    result.transcript = transcript;
+    VoiceTask *test_task = (VoiceTask *)&result;
+    int previous_count = view.count;
+    int previous_rounds = history.count;
+    SetWindowTextW(edit,L"已有草稿。");
+    voice_task=test_task;
+    voice_status(VOICE_ASR,L"识别中");
+    send_text(NULL);
+    SendMessageW(chat,VOICE_DONE,0,(LPARAM)&result);
+    if (voice_task!=test_task || view.count!=previous_count) {
+        voice_task=NULL;
+        return FALSE;
+    }
+    SendMessageW(chat,VOICE_DONE,(WPARAM)test_task,(LPARAM)&result);
+    wchar_t draft[64];
+    GetWindowTextW(edit,draft,_countof(draft));
+    if (wcscmp(draft,L"已有草稿。 打开 C 盘") || voice_task ||
+        view.voice_phase!=VOICE_IDLE || history.count!=previous_rounds ||
+        view.count!=previous_count || (GetWindowLongW(edit,GWL_STYLE)&ES_READONLY)) return FALSE;
+
+    result.transcript=NULL;
+    wcscpy_s(result.error,_countof(result.error),L"HTTPS 请求失败，请检查网络后重试。");
+    voice_task=test_task;
+    voice_status(VOICE_ASR,L"识别中");
+    SendMessageW(chat,VOICE_DONE,(WPARAM)test_task,(LPARAM)&result);
+    GetWindowTextW(edit,draft,_countof(draft));
+    return !wcscmp(draft,L"已有草稿。 打开 C 盘") &&
+        wcsstr(view.voice_hint,L"检查网络") && view.voice_phase==VOICE_IDLE;
 }
 
 /* 冒烟测试与正常输入使用同一套窗口消息和网络接口。 */
@@ -535,6 +724,7 @@ static int check_ui(BOOL online, BOOL search)
     SendMessageW(pet,WM_LBUTTONUP,0,MAKELPARAM(100,100));
     if (!IsWindowVisible(chat) || IsWindowVisible(pet)) return 19;
     if (!online && !check_source_rows()) return 22;
+    if (!online && !check_transcript_draft()) return 23;
     return 0;
 }
 
@@ -562,11 +752,17 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE prev,PWSTR args,int show)
     }
     DWORD n=GetEnvironmentVariableW(L"DEEPSEEK_API_KEY",NULL,0);
     view.has_key=n>1 && n<=512;
+    view.autoplay=!test_mode;
     reset_view();
     to_chat();
     if (test_mode) return check_ui(online_test,search_test);
     MSG msg;
     while (GetMessageW(&msg,NULL,0,0)>0) {
+        if (msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE && !composing &&
+            (msg.hwnd==edit || msg.hwnd==chat) && view.voice_phase!=VOICE_IDLE) {
+            stop_voice();
+            continue;
+        }
         if (msg.hwnd==edit && msg.message==WM_KEYDOWN && !composing) {
             if (msg.wParam==VK_RETURN && !(GetKeyState(VK_SHIFT)&0x8000)) {
                 if (!(msg.lParam & (1L<<30))) send_text(NULL);

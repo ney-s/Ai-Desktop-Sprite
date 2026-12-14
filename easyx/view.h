@@ -9,7 +9,7 @@
 #define PET_KEY RGB(255,0,255)
 #define MAX_DISPLAY 60
 enum { BOT, USER_MSG, LOCAL_MSG, ERROR_MSG };
-enum { BTN_NONE, BTN_SEND, BTN_NEW, BTN_PET, BTN_TIME, BTN_CALC, BTN_NOTE, BTN_HELP, BTN_COPY, BTN_SEARCH, BTN_STUDY, BTN_PLAN, BTN_COUNT };
+enum { BTN_NONE, BTN_SEND, BTN_NEW, BTN_PET, BTN_TIME, BTN_CALC, BTN_NOTE, BTN_HELP, BTN_COPY, BTN_SEARCH, BTN_VOICE, BTN_AUTOPLAY, BTN_STUDY, BTN_PLAN, BTN_COUNT };
 typedef struct {
     int kind;
     wchar_t *text;
@@ -18,10 +18,16 @@ typedef struct {
     int source_count;
     RECT source_rows[SEARCH_SOURCE_LIMIT];
 } Bubble;
+typedef enum {
+    VOICE_IDLE, VOICE_RECORDING, VOICE_FINISHING, VOICE_ASR, VOICE_TTS, VOICE_PLAYING, VOICE_STOPPING
+} VoicePhase;
+
 typedef struct {
     Bubble items[MAX_DISPLAY];
     int count, rounds, scroll, hover;
-    BOOL busy, has_key, focused, web_search;
+    BOOL busy, has_key, focused, web_search, autoplay;
+    VoicePhase voice_phase;
+    wchar_t voice_hint[256];
 } View;
 
 #ifdef __cplusplus
