@@ -14,10 +14,10 @@ static const RECT buttons[BTN_COUNT] = {
     {0,0,0,0}, {806,510,882,562}, {781,17,894,52}, {654,17,769,52},
     {20,332,198,376}, {20,384,198,428}, {20,436,198,480}, {20,488,198,532},
     {751,581,899,610}, {527,17,643,52}, {700,510,794,562},
-    {615,581,744,610}, {248,382,559,440}, {573,382,884,440}
+    {615,581,744,610}, {414,17,517,52}, {248,382,559,440}, {573,382,884,440}
 };
 static const wchar_t *labels[] = {L"",L"发送",L"新对话",L"桌宠模式",
-    L"查看时间",L"打开计算器",L"打开记事本",L"更多指令",L"复制最近回复",L"联网搜索",L"语音输入",L"自动播报"};
+    L"查看时间",L"打开计算器",L"打开记事本",L"更多指令",L"复制最近回复",L"联网搜索",L"语音输入",L"自动播报",L"AI 设置"};
 
 int View_Hit(int x, int y)
 {
@@ -206,10 +206,10 @@ static void DrawIdleSprite(ULONGLONG elapsed_ms)
 
 static void draw_buttons(const View *v)
 {
-    for (int i=1; i<=BTN_AUTOPLAY; ++i) {
+    for (int i=1; i<=BTN_SETTINGS; ++i) {
         const RECT &r = buttons[i];
         int x = r.left, y = r.top, w=r.right-x, h=r.bottom-y;
-        bool hot=v->hover==i, disabled=v->busy && i!=BTN_PET;
+        bool hot=v->hover==i, disabled=v->busy && i!=BTN_PET && i!=BTN_SETTINGS;
         COLORREF color = disabled ? RGB(140,153,176) : ink;
         const wchar_t *s=labels[i];
         if (i==BTN_SEND) {
@@ -240,6 +240,8 @@ static void draw_buttons(const View *v)
             box(x,y,w,h,8,v->autoplay ? RGB(222,234,255) :
                 hot ? RGB(227,236,252) : RGB(239,244,253));
             color = v->autoplay ? blue : muted;
+        } else if (i==BTN_SETTINGS) {
+            box(r.left,r.top,r.right-r.left,r.bottom-r.top,10,hot ? RGB(221,232,255) : RGB(233,240,254));
         } else if (i==BTN_COPY) {
             color=hot ? blue : muted;
         } else if (i>=BTN_TIME) {
@@ -271,8 +273,8 @@ static void sidebar(const View *v)
     DrawIdleSprite(GetTickCount64());
     label(22,296,L"本机工具",16,muted,600);
     setfillcolor(v->has_key ? RGB(19,162,127) : RGB(214,137,29)); solidcircle(28,571,5);
-    label(42,560,v->has_key ? L"DeepSeek" : L"本地模式",18,ink,600);
-    label(22,586,v->has_key ? L"deepseek-flash" : L"未设置 API Key",15,muted);
+    label(42,560,v->has_key ? v->provider_name : L"本地模式",18,ink,600);
+    label(22,586,v->has_key ? v->model_name : L"未设置 API Key",15,muted);
 }
 
 /* 按像素宽度分行，长英文和 UTF-16 代理对也能正常显示。 */
@@ -306,28 +308,42 @@ static void layout_text(HDC dc, Bubble *b, int x, int y, bool draw)
     }
 }
 
-static const int source_row_height = 31;
 static const int source_heading_height = 27;
+static int source_row_height(const SearchSource *source)
+{
+    return source->snippet[0] ? 74 : 31;
+}
 static const RECT chat_clip = {230,72,912,481};
 
 static void draw_sources(HDC dc, Bubble *b, int left, int top)
 {
+    font(16,muted);
     SetTextColor(dc,muted);
+    SetBkMode(dc,TRANSPARENT);
     TextOutW(dc,left+16,top,L"网页来源",4);
+    int y = top + source_heading_height;
     for (int i = 0; i < b->source_count; ++i) {
         const SearchSource *source = &b->sources[i];
-        int y = top + source_heading_height + i*source_row_height;
-        RECT row = {left+13,y,left+b->width-13,y+source_row_height-3};
+        RECT row = {left+13,y,left+b->width-13,y+source_row_height(source)-3};
+        y += source_row_height(source);
         if (!IntersectRect(&b->source_rows[i],&row,&chat_clip)) continue;
         box(row.left,row.top,row.right-row.left,row.bottom-row.top,6,RGB(235,241,254));
         SetTextColor(dc,blue);
-        RECT title_bounds = {row.left+8,row.top,row.right-28,row.bottom};
+        RECT title_bounds = {row.left+8,row.top,row.right-28,row.top+28};
+        font(16,blue);
         wchar_t title[SEARCH_TITLE_SIZE+8];
         swprintf_s(title,_countof(title),L"%d. %ls",i+1,
             *source->title ? source->title : L"打开来源网页");
         DrawTextW(dc,title,-1,&title_bounds,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
-        RECT arrow_bounds = {row.right-26,row.top,row.right-2,row.bottom};
+        RECT arrow_bounds = {row.right-26,row.top,row.right-2,row.top+28};
         DrawTextW(dc,L"↗",1,&arrow_bounds,DT_CENTER|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX);
+        if (source->snippet[0]) {
+            font(14,muted);
+            RECT snippet_bounds={row.left+8,row.top+29,row.right-8,row.bottom-5};
+            DrawTextW(dc,source->snippet,-1,&snippet_bounds,
+                      DT_WORDBREAK|DT_END_ELLIPSIS|DT_NOPREFIX|DT_EDITCONTROL);
+        }
+        font(18,ink);
     }
 }
 
@@ -344,7 +360,9 @@ static void messages(HDC dc, View *v)
             b->height=b->text_height;
             if (b->source_count) {
                 b->width=max(420,b->width);
-                b->height+=source_heading_height+b->source_count*source_row_height+9;
+                b->height+=source_heading_height+9;
+                for (int j=0;j<b->source_count;++j)
+                    b->height+=source_row_height(&b->sources[j]);
             }
         }
         total+=b->height+15;
@@ -389,7 +407,7 @@ void View_Chat(HDC dc, View *v)
     swprintf_s(status,64,L"%ls   ·   记忆 %d / 10 轮",
         v->busy ? (v->web_search ? L"检索中" : L"正在回复") :
         v->has_key ? L"AI 对话" : L"本机助手",v->rounds);
-    label(316,24,status,16,muted);
+    label(250,47,status,13,muted);
     setlinecolor(edge); setlinestyle(PS_SOLID,1); line(246,67,891,67);
     HDC src=GetImageHDC(&frame);
     messages(src,v);

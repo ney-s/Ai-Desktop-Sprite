@@ -12,7 +12,7 @@ typedef struct {
     wchar_t error[DS_ERROR_SIZE];
     SearchSource sources[SEARCH_SOURCE_LIMIT];
     int source_count;
-    BOOL web_search;
+    BOOL web_search, complete;
 } ChatResult;
 
 typedef struct {
@@ -26,6 +26,7 @@ typedef struct {
 
 void Chat_Clear(History *history);
 void Chat_Remember(History *history, const wchar_t *question, const wchar_t *answer);
-BOOL Chat_Start(HWND owner, const History *history, const wchar_t *question, BOOL web_search);
+BOOL Chat_Start(HWND owner, const History *history, const wchar_t *question,
+                BOOL web_search, AiProvider provider, WPARAM generation, HANDLE cancel);
 BOOL Chat_TestStream(void);
 int RunChecks(void);

@@ -50,6 +50,8 @@
     <ClCompile Include="app\chat.c" />
     <ClCompile Include="app\voice.c" />
     <ClCompile Include="app\ai\deepseek_client.c" />
+    <ClCompile Include="app\ai\ai_config.c" />
+    <ClCompile Include="app\ai\ai_settings.c" />
     <ClCompile Include="app\ai\cJSON.c" />
     <ClCompile Include="native\engine.c" />
     <ClCompile Include="native\actions\registry.c" />

@@ -10,6 +10,7 @@
 enum { RecordingSeconds = 30, InputBuffers = 4, WaveHeaderSize = 44, SpeechTextLimit = 5000 };
 
 struct VoiceTask {
+    AiConnection connection;
     HWND owner;
     HANDLE cancel, finish;
     wchar_t *speech;
@@ -227,6 +228,7 @@ static void free_task(VoiceTask *task)
     if (task->cancel) CloseHandle(task->cancel);
     if (task->finish) CloseHandle(task->finish);
     free(task->speech);
+    SecureZeroMemory(&task->connection,sizeof(task->connection));
     free(task);
 }
 
@@ -236,7 +238,8 @@ static unsigned __stdcall voice_worker(void *context)
     VoiceResult result = {0};
     if (task->speech) {
         result.shortened = task->shortened;
-        deepseek_synthesize_pcm(task->speech,task->cancel,&result.pcm,&result.pcm_size,result.error);
+        Ai_Synthesize(&task->connection,task->speech,task->cancel,&result.pcm,
+                      &result.pcm_size,&result.sample_rate,result.error);
     } else {
         size_t size = 0;
         char *wav = capture_wav(task,&size,result.error);
@@ -244,7 +247,7 @@ static unsigned __stdcall voice_worker(void *context)
             if (!cancelled(task)) {
                 SendMessageW(task->owner,VOICE_RECOGNIZING,(WPARAM)task,0);
                 if (!cancelled(task))
-                    deepseek_transcribe_wav(wav,size,task->cancel,&result.transcript,result.error);
+                    Ai_Transcribe(&task->connection,wav,size,task->cancel,&result.transcript,result.error);
             }
             SecureZeroMemory(wav,size);
             free(wav);
@@ -257,11 +260,12 @@ static unsigned __stdcall voice_worker(void *context)
     return 0;
 }
 
-static VoiceTask *start_task(HWND owner, const wchar_t *speech)
+static VoiceTask *start_task(HWND owner, const wchar_t *speech, AiProvider provider)
 {
     VoiceTask *task = calloc(1,sizeof(*task));
     if (!task) return NULL;
     task->owner = owner;
+    if (!Ai_Load(provider,&task->connection)) { free_task(task); return NULL; }
     task->cancel = CreateEventW(NULL,TRUE,FALSE,NULL);
     if (speech) task->speech = spoken_text(speech,&task->shortened);
     else task->finish = CreateEventW(NULL,TRUE,FALSE,NULL);
@@ -278,8 +282,11 @@ static VoiceTask *start_task(HWND owner, const wchar_t *speech)
     return task;
 }
 
-VoiceTask *Voice_Record(HWND owner) { return start_task(owner,NULL); }
-VoiceTask *Voice_Synthesize(HWND owner, const wchar_t *reply) { return start_task(owner,reply); }
+VoiceTask *Voice_Record(HWND owner, AiProvider provider) { return start_task(owner,NULL,provider); }
+VoiceTask *Voice_Synthesize(HWND owner, const wchar_t *reply, AiProvider provider)
+{
+    return start_task(owner,reply,provider);
+}
 
 void Voice_FinishRecording(VoiceTask *task)
 {
@@ -291,14 +298,14 @@ void Voice_Cancel(VoiceTask *task)
     if (task) SetEvent(task->cancel);
 }
 
-VoicePlayer *Voice_Play(char *pcm, size_t size, wchar_t error[DS_ERROR_SIZE])
+VoicePlayer *Voice_Play(char *pcm, size_t size, DWORD sample_rate, wchar_t error[DS_ERROR_SIZE])
 {
     VoicePlayer *player = calloc(1,sizeof(*player));
     if (!player) {
         set_error(error,L"内存不足，无法播放语音。");
         return NULL;
     }
-    WAVEFORMATEX format = pcm_format(24000);
+    WAVEFORMATEX format = pcm_format(sample_rate);
     MMRESULT code = waveOutOpen(&player->device,WAVE_MAPPER,&format,0,0,CALLBACK_NULL);
     if (!code) {
         player->header.lpData = pcm;
@@ -349,4 +356,34 @@ BOOL Voice_Test(void)
     wchar_t error[DS_ERROR_SIZE];
     capture_error(error,MMSYSERR_NOTENABLED);
     return ok && wcsstr(error,L"权限") != NULL;
+}
+
+int Voice_CheckOnline(AiProvider provider, wchar_t error[DS_ERROR_SIZE])
+{
+    AiConnection connection;
+    if (!Ai_Load(provider,&connection)) {
+        set_error(error,L"没有可用于语音测试的密钥。");
+        return 24;
+    }
+    char *pcm = NULL, *wav = NULL;
+    wchar_t *text = NULL;
+    size_t size = 0;
+    DWORD rate = 0;
+    int code = 25;
+    if (Ai_Synthesize(&connection,L"你好，我是小蓝。",NULL,&pcm,&size,&rate,error)) {
+        code = 26;
+        wav = malloc(WaveHeaderSize+size);
+        if (wav && size <= 7u*1024*1024) {
+            wav_header(wav,rate,(DWORD)size);
+            memcpy(wav+WaveHeaderSize,pcm,size);
+            if (Ai_Transcribe(&connection,wav,WaveHeaderSize+size,NULL,&text,error) &&
+                text && wcsstr(text,L"你好"))
+                code = 0;
+        }
+    }
+    SecureZeroMemory(&connection,sizeof(connection));
+    free(pcm);
+    free(wav);
+    free(text);
+    return code;
 }

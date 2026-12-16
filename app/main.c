@@ -25,7 +25,36 @@ static wchar_t pending[2049];
 static wchar_t pressed_source[SEARCH_URL_SIZE];
 static VoiceTask *voice_task;
 static VoicePlayer *voice_player;
-static BOOL suppress_reply_voice;
+static BOOL suppress_reply_voice, voice_notice[AI_PROVIDER_COUNT], settings_open;
+static HANDLE chat_cancel;
+static WPARAM chat_generation;
+static AiProvider provider;
+static wchar_t model_name[48];
+
+static void load_provider(void)
+{
+    provider=Ai_SelectedProvider();
+    AiConnection connection;
+    view.has_key=Ai_Load(provider,&connection)!=AI_KEY_NONE;
+    SecureZeroMemory(&connection,sizeof(connection));
+    view.provider_name=Ai_Name(provider);
+    swprintf_s(model_name,_countof(model_name),L"%hs",Ai_Model(provider));
+    view.model_name=model_name;
+}
+
+static void release_chat_request(BOOL cancel)
+{
+    if (chat_cancel) {
+        if (cancel) SetEvent(chat_cancel);
+        CloseHandle(chat_cancel);
+        chat_cancel=NULL;
+    }
+    if (cancel) {
+        ++chat_generation;
+        view.busy=FALSE;
+        SecureZeroMemory(pending,sizeof(pending));
+    }
+}
 
 static void refresh(void)
 {
@@ -86,10 +115,17 @@ static void press_voice_button(void)
     }
     if (view.busy || composing) return;
     if (!view.has_key) {
-        voice_status(VOICE_IDLE,L"语音需要 DEEPSEEK_API_KEY。");
+        voice_status(VOICE_IDLE,L"请先在 AI 设置中填写 API Key。");
         return;
     }
-    voice_task=Voice_Record(chat);
+    if (!voice_notice[provider]) {
+        wchar_t prompt[160];
+        swprintf_s(prompt,_countof(prompt),L"结束录音后，录音会发送给 %ls 转成文字，并可能计费。继续录音吗？",
+                   Ai_Name(provider));
+        if (MessageBoxW(chat,prompt,L"语音输入",MB_YESNO|MB_ICONINFORMATION)!=IDYES) return;
+        voice_notice[provider]=TRUE;
+    }
+    voice_task=Voice_Record(chat,provider);
     if (voice_task) voice_status(VOICE_RECORDING,L"录音中 · 点「说完」或满 30 秒后上传 · Esc 取消");
     else voice_status(VOICE_IDLE,L"无法启动录音，请重试。");
 }
@@ -134,7 +170,7 @@ static void finish_voice(VoiceTask *task, VoiceResult *result)
         voice_status(VOICE_IDLE,NULL);
         add_transcript(result->transcript);
     } else if (result->pcm) {
-        voice_player=Voice_Play(result->pcm,result->pcm_size,result->error);
+        voice_player=Voice_Play(result->pcm,result->pcm_size,result->sample_rate,result->error);
         if (voice_player) {
             result->pcm=NULL;
             voice_status(VOICE_PLAYING,result->shortened ? L"播报中 · 只读前 5000 字符" :
@@ -168,13 +204,14 @@ static void add(int kind, const wchar_t *text)
 
 static void reset_view(void)
 {
+    release_chat_request(TRUE);
     stop_voice();
     for (int i=0;i<view.count;++i) clear_bubble(&view.items[i]);
     view.count=0;
     Chat_Clear(&history);
     add(BOT,view.has_key ?
         L"你好，我是小蓝！\n想聊点什么？也可以试试左边的本机工具。" :
-        L"你好，我是小蓝！可以直接发送「打开微信」等本机命令。\n使用 AI 对话、联网搜索或语音时，请先设置 DEEPSEEK_API_KEY。");
+        L"你好，我是小蓝！可以直接发送「打开微信」等本机命令。\n使用 AI 对话、联网搜索或语音时，请先打开「AI 设置」填写 API Key。");
     refresh();
 }
 
@@ -206,7 +243,7 @@ static wchar_t *copyable_reply(const Bubble *bubble)
     size_t capacity = wcslen(bubble->text) + _countof(heading);
     for (int i = 0; i < bubble->source_count; ++i) {
         const SearchSource *source = &bubble->sources[i];
-        capacity += wcslen(source->title) + wcslen(source->url) + 12;
+        capacity += wcslen(source->title) + wcslen(source->url) + wcslen(source->snippet) + 14;
     }
     wchar_t *text = malloc(capacity*sizeof(*text));
     if (!text) return NULL;
@@ -216,8 +253,8 @@ static wchar_t *copyable_reply(const Bubble *bubble)
     for (int i = 0; i < bubble->source_count; ++i) {
         const SearchSource *source = &bubble->sources[i];
         size_t used = wcslen(text);
-        swprintf_s(text+used,capacity-used,L"%d. %ls\r\n%ls\r\n",i+1,
-            *source->title ? source->title : L"网页来源",source->url);
+        swprintf_s(text+used,capacity-used,L"%d. %ls\r\n%ls\r\n%ls\r\n",i+1,
+            *source->title ? source->title : L"网页来源",source->snippet,source->url);
     }
     return text;
 }
@@ -263,14 +300,16 @@ static void send_text(const wchar_t *shortcut)
         add(LOCAL_MSG,local);
         free(local);
     } else if (!view.has_key) {
-        add(ERROR_MSG,L"还未连接 DeepSeek。设置 DEEPSEEK_API_KEY 后重启，或输入 /帮助 使用本机功能。");
+        add(ERROR_MSG,L"请在「AI 设置」填写所选服务商的 API Key，或输入 /帮助 使用本机功能。");
     } else {
         wcscpy_s(pending,_countof(pending),p);
-        if (Chat_Start(chat,&history,p,view.web_search)) {
+        chat_cancel=CreateEventW(NULL,TRUE,FALSE,NULL);
+        if (chat_cancel && Chat_Start(chat,&history,p,view.web_search,provider,++chat_generation,chat_cancel)) {
             add(BOT,L"");
             refresh();
             return;
         }
+        release_chat_request(TRUE);
         add(ERROR_MSG,L"创建聊天请求失败，请再试一次。");
     }
     view.busy=FALSE;
@@ -286,6 +325,19 @@ static void handle_button(int button)
         if (!view.autoplay && (view.voice_phase==VOICE_TTS || view.voice_phase==VOICE_PLAYING))
             stop_voice();
         refresh();
+        return;
+    }
+    if (button==BTN_SETTINGS) {
+        settings_open=TRUE;
+        BOOL changed=Ai_ShowSettings(chat);
+        settings_open=FALSE;
+        if (changed) {
+            load_provider();
+            SetWindowTextW(edit,L"");
+            view.web_search=FALSE;
+            reset_view();
+        }
+        SetFocus(edit);
         return;
     }
     if (view.busy) return;
@@ -304,6 +356,7 @@ static void handle_button(int button)
     case BTN_SEND: send_text(NULL); break;
     case BTN_COPY: copy_reply(); break;
     case BTN_SEARCH:
+        if (!view.has_key) { handle_button(BTN_SETTINGS); break; }
         if (view.has_key) {
             view.web_search = !view.web_search;
             refresh();
@@ -455,14 +508,14 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         finish_voice((VoiceTask *)w,(VoiceResult *)l);
         return 0;
     case CHAT_PART:
-        if (view.busy && view.count && l) {
+        if (w==chat_generation && view.busy && view.count && l) {
             append_reply(&view.items[view.count-1],(const wchar_t *)l);
             refresh();
         }
         return 0;
     case CHAT_TOOL: {
         const ToolCall *call=(const ToolCall *)l;
-        if (!view.busy || !call) return 0;
+        if (w!=chat_generation || !view.busy || !call || settings_open) return 0;
         if (strcmp(call->name,"open_app")==0 && !IsWindowVisible(hwnd)) to_chat();
         char *out=Engine_ModelCall(call->name,call->arguments);
         cJSON *result=out ? cJSON_Parse(out) : NULL;
@@ -480,28 +533,30 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
         return (LRESULT)out;
     }
     case CHAT_DONE:
-        if (view.count && view.busy) {
+        if (w==chat_generation && view.count && view.busy) {
             Bubble *last=&view.items[view.count-1];
             const ChatResult *result = (const ChatResult *)l;
-            if (w && last->text && *last->text) {
+            if (result && result->complete && last->text && *last->text) {
                 Chat_Remember(&history,pending,last->text);
-                if (view.autoplay && !suppress_reply_voice && IsWindowVisible(hwnd)) {
-                    voice_task=Voice_Synthesize(hwnd,last->text);
+                if (view.autoplay && !suppress_reply_voice && !settings_open && IsWindowVisible(hwnd)) {
+                    voice_task=Voice_Synthesize(hwnd,last->text,provider);
                     if (voice_task) voice_status(VOICE_TTS,L"正在生成播报…");
                     else voice_status(VOICE_IDLE,L"无法启动语音播报。");
                 }
-                if (result && result->web_search) attach_search_sources(last,result);
             } else {
                 if (last->text && *last->text) append_reply(last,L"\n\n");
-                last->kind=ERROR_MSG;
+                last->kind=result && result->source_count ? BOT : ERROR_MSG;
                 append_reply(last,result && *result->error ? result->error : L"未收到回复。");
             }
+            if (result && result->source_count) attach_search_sources(last,result);
+            release_chat_request(FALSE);
             SecureZeroMemory(pending,sizeof(pending));
             view.busy=FALSE;
             refresh();
         }
         return 0;
     case WM_CLOSE:
+        release_chat_request(TRUE);
         stop_voice();
         voice_task=NULL;
         DestroyWindow(hwnd);
@@ -599,7 +654,7 @@ static BOOL create_windows(HINSTANCE instance, BOOL test_mode)
     AdjustWindowRect(&r,style,FALSE);
     int width=r.right-r.left, height=r.bottom-r.top;
     SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-    chat=CreateWindowW(chat_class,L"AI 桌面精灵 · 小蓝 1.4",style,
+    chat=CreateWindowW(chat_class,L"AI 桌面精灵 · 小蓝 1.5",style,
         max(work.left,(work.left+work.right-width)/2),max(work.top,(work.top+work.bottom-height)/2),
         width,height,NULL,NULL,instance,NULL);
     if (!chat) return FALSE;
@@ -627,6 +682,7 @@ static BOOL check_source_rows(void)
     result.source_count = 1;
     wcscpy_s(result.sources[0].title,SEARCH_TITLE_SIZE,L"Microsoft Learn 文档");
     wcscpy_s(result.sources[0].url,SEARCH_URL_SIZE,L"https://learn.microsoft.com/");
+    wcscpy_s(result.sources[0].snippet,SEARCH_SNIPPET_SIZE,L"这里是搜索摘要。");
     Bubble *reply = &view.items[view.count-1];
     attach_search_sources(reply,&result);
     refresh();
@@ -636,7 +692,8 @@ static BOOL check_source_rows(void)
     const SearchSource *hit = View_SourceAt(&view,link.left+10,link.top+4);
     if (!hit || wcscmp(hit->url,result.sources[0].url)) return FALSE;
     wchar_t *copy = copyable_reply(reply);
-    BOOL copied = copy && wcsstr(copy,result.sources[0].title) && wcsstr(copy,result.sources[0].url);
+    BOOL copied = copy && wcsstr(copy,result.sources[0].title) && wcsstr(copy,result.sources[0].url) &&
+        wcsstr(copy,result.sources[0].snippet);
     free(copy);
     if (!copied) return FALSE;
 
@@ -714,7 +771,7 @@ static int check_ui(BOOL online, BOOL search)
     if (search) {
         BOOL found = FALSE;
         for (int i = 0; i < last->source_count; ++i)
-            if (wcsstr(last->sources[i].url,L"https://learn.microsoft.com/")) found = TRUE;
+            if (last->sources[i].title[0] && SearchSource_IsWebUrl(last->sources[i].url)) found = TRUE;
         if (!found) return 21;
     }
     SendMessageW(chat,WM_LBUTTONUP,0,MAKELPARAM(712,35));
@@ -725,6 +782,7 @@ static int check_ui(BOOL online, BOOL search)
     if (!IsWindowVisible(chat) || IsWindowVisible(pet)) return 19;
     if (!online && !check_source_rows()) return 22;
     if (!online && !check_transcript_draft()) return 23;
+    if (!online && !Ai_CheckSettings(chat)) return 27;
     return 0;
 }
 
@@ -734,7 +792,23 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE prev,PWSTR args,int show)
     Action_InitDefaults();
     if (!wcscmp(args,L"--self-test")) return RunChecks();
     if (GetSystemMetrics(SM_CYSCREEN)<720 || GetSystemMetrics(SM_CXSCREEN)<960) SetProcessDPIAware();
-    BOOL search_test = !wcscmp(args,L"--search-test");
+    BOOL force_deepseek = !wcscmp(args,L"--search-test-deepseek") || !wcscmp(args,L"--voice-test-deepseek");
+    BOOL force_glm = !wcscmp(args,L"--search-test-glm") || !wcscmp(args,L"--voice-test-glm");
+    if (!wcsncmp(args,L"--voice-test-",13) && (force_deepseek || force_glm)) {
+        wchar_t error[DS_ERROR_SIZE] = {0};
+        int result = Voice_CheckOnline(force_glm ? AI_GLM : AI_DEEPSEEK,error);
+        if (result && error[0]) {
+            HANDLE output = GetStdHandle(STD_ERROR_HANDLE);
+            char *message = encode_utf8(error);
+            if (message && output && output!=INVALID_HANDLE_VALUE) {
+                DWORD written;
+                WriteFile(output,message,(DWORD)strlen(message),&written,NULL);
+            }
+            free(message);
+        }
+        return result;
+    }
+    BOOL search_test = !wcscmp(args,L"--search-test") || force_deepseek || force_glm;
     BOOL online_test = search_test || !wcscmp(args,L"--online-test");
     BOOL test_mode = online_test || !wcscmp(args,L"--ui-test");
     HWND existing = test_mode ? NULL : FindWindowW(CHAT_CLASS,NULL);
@@ -750,8 +824,15 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE prev,PWSTR args,int show)
         MessageBoxW(NULL,L"创建窗口失败，请检查系统图形环境。",L"AI 桌面精灵",MB_ICONERROR);
         return 1;
     }
-    DWORD n=GetEnvironmentVariableW(L"DEEPSEEK_API_KEY",NULL,0);
-    view.has_key=n>1 && n<=512;
+    load_provider();
+    if (force_deepseek || force_glm) {
+        AiConnection connection;
+        provider=force_glm ? AI_GLM : AI_DEEPSEEK;
+        view.has_key=Ai_Load(provider,&connection)!=AI_KEY_NONE;
+        SecureZeroMemory(&connection,sizeof(connection));
+        view.provider_name=Ai_Name(provider);
+        swprintf_s(model_name,_countof(model_name),L"%hs",Ai_Model(provider));
+    }
     view.autoplay=!test_mode;
     reset_view();
     to_chat();
