@@ -5,6 +5,7 @@
 #define CHAT_PART (WM_APP + 1)
 #define CHAT_TOOL (WM_APP + 2)
 #define CHAT_DONE (WM_APP + 3)
+#define CHAT_SOURCES (WM_APP + 6)
 #define MAX_ROUNDS 10
 #include "search_source.h"
 

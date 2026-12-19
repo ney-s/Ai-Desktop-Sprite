@@ -209,15 +209,19 @@ static void draw_buttons(const View *v)
     for (int i=1; i<=BTN_SETTINGS; ++i) {
         const RECT &r = buttons[i];
         int x = r.left, y = r.top, w=r.right-x, h=r.bottom-y;
-        bool hot=v->hover==i, disabled=v->busy && i!=BTN_PET && i!=BTN_SETTINGS;
+        bool hot=v->hover==i, disabled=v->busy && i!=BTN_PET && i!=BTN_SETTINGS && i!=BTN_NEW;
         COLORREF color = disabled ? RGB(140,153,176) : ink;
         const wchar_t *s=labels[i];
         if (i==BTN_SEND) {
-            disabled = disabled || v->voice_phase==VOICE_RECORDING ||
-                v->voice_phase==VOICE_FINISHING || v->voice_phase==VOICE_ASR;
-            box(x,y,w,h,13,disabled ? RGB(139,161,218) : hot ? RGB(35,68,189) : blue);
+            disabled = !v->busy && (v->voice_phase==VOICE_RECORDING ||
+                v->voice_phase==VOICE_FINISHING || v->voice_phase==VOICE_ASR ||
+                v->voice_phase==VOICE_STOPPING);
+            if (v->busy) s=L"停止生成";
+            else if (disabled) s=L"等待中";
+            COLORREF fill=v->busy ? (hot ? RGB(147,48,58) : RGB(172,57,69)) :
+                (disabled ? RGB(139,161,218) : hot ? RGB(35,68,189) : blue);
+            box(x,y,w,h,13,fill);
             color=white;
-            if (disabled) s=L"等待中";
         } else if (i==BTN_SEARCH) {
             disabled = disabled || !v->has_key;
             bool enabled = v->web_search && v->has_key;
@@ -280,7 +284,7 @@ static void sidebar(const View *v)
 /* 按像素宽度分行，长英文和 UTF-16 代理对也能正常显示。 */
 static void layout_text(HDC dc, Bubble *b, int x, int y, bool draw)
 {
-    const wchar_t *p=b->text && b->text[0] ? b->text : L"正在思考…";
+    const wchar_t *p=b->text && b->text[0] ? b->text : b->note[0] ? L"" : L"正在思考…";
     int rows=0, widest=0;
     while (*p) {
         int len=(int)wcscspn(p,L"\r\n");
@@ -314,6 +318,21 @@ static int source_row_height(const SearchSource *source)
     return source->snippet[0] ? 74 : 31;
 }
 static const RECT chat_clip = {230,72,912,481};
+
+static int reply_note(HDC dc, const Bubble *b, int x, int y, bool draw)
+{
+    if (!b->note[0]) return 0;
+    font(15,muted,500);
+    RECT note={x,y,x+b->width-32,y};
+    UINT format=DT_WORDBREAK|DT_NOPREFIX;
+    int height=DrawTextW(dc,b->note,-1,&note,format|DT_CALCRECT);
+    if (draw && height) {
+        RECT bounds={x,y,x+b->width-32,y+height};
+        SetTextColor(dc,muted);
+        DrawTextW(dc,b->note,-1,&bounds,format);
+    }
+    return height;
+}
 
 static void draw_sources(HDC dc, Bubble *b, int left, int top)
 {
@@ -356,10 +375,12 @@ static void messages(HDC dc, View *v)
         Bubble *b=&v->items[i];
         ZeroMemory(b->source_rows,sizeof(b->source_rows));
         if (!b->height) {
+            font(18,ink);
             layout_text(dc,b,0,0,false);
             b->height=b->text_height;
+            if (b->note[0] || b->source_count) b->width=max(420,b->width);
+            if (b->note[0]) b->height+=reply_note(dc,b,0,0,false)+6;
             if (b->source_count) {
-                b->width=max(420,b->width);
                 b->height+=source_heading_height+9;
                 for (int j=0;j<b->source_count;++j)
                     b->height+=source_row_height(&b->sources[j]);
@@ -381,10 +402,16 @@ static void messages(HDC dc, View *v)
             COLORREF fg=user ? white : error ? RGB(168,48,55) : local ? RGB(21,106,94) : ink;
             box(x-1,y-1,b->width+2,b->height+3,15,user ? blue : edge);
             box(x,y,b->width,b->height,14,bg);
+            font(18,fg);
             SetTextColor(dc,fg);
             SetBkMode(dc,TRANSPARENT);
             layout_text(dc,b,x+16,y+11,true);
-            if (b->source_count) draw_sources(dc,b,x,y+b->text_height);
+            int bottom=y+b->text_height;
+            if (b->note[0]) {
+                int note_y=b->text && *b->text ? bottom-3 : y+9;
+                bottom+=reply_note(dc,b,x+16,note_y,true)+6;
+            }
+            if (b->source_count) draw_sources(dc,b,x,bottom);
         }
         y+=b->height+15;
     }

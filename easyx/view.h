@@ -13,6 +13,7 @@ enum { BTN_NONE, BTN_SEND, BTN_NEW, BTN_PET, BTN_TIME, BTN_CALC, BTN_NOTE, BTN_H
 typedef struct {
     int kind;
     wchar_t *text;
+    wchar_t note[256];
     int width, height, text_height;
     SearchSource *sources;
     int source_count;

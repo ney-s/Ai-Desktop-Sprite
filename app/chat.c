@@ -183,10 +183,6 @@ static BOOL read_event(Stream *s)
     const char *text = str_field(delta, "content");
     if (reason && (!strcmp(reason,"stop") || !strcmp(reason,"tool_calls"))) s->finished=TRUE;
     BOOL ok = cJSON_IsArray(choices) && !cJSON_GetObjectItemCaseSensitive(root, "error");
-    if (reason && !strcmp(reason, "length")) {
-        wcscpy_s(s->result.error, DS_ERROR_SIZE, L"回复达到长度上限，请缩小问题范围。");
-        ok = FALSE;
-    }
     if (ok && text && *text) {
         wchar_t *part = decode_utf8(text);
         if (part && s->owner && !cancelled(s))
@@ -194,6 +190,11 @@ static BOOL read_event(Stream *s)
         ok = part != NULL;
         s->has_text = TRUE;
         free(part);
+    }
+    if (reason && !strcmp(reason, "length")) {
+        wcscpy_s(s->result.error, DS_ERROR_SIZE, L"回复达到长度上限，请缩小问题范围。");
+        cJSON_Delete(root);
+        return FALSE;
     }
     if (s->result.web_search) {
         cJSON_Delete(root);
@@ -311,11 +312,14 @@ static unsigned __stdcall run_request(void *context)
             wcscpy_s(s->result.error,DS_ERROR_SIZE,L"没有找到可显示的网页结果，请换个关键词。");
             ready = FALSE;
         }
-        if (ready) ready = add_search_context(s);
+        if (ready && !cancelled(s)) {
+            SendMessageW(s->owner,CHAT_SOURCES,s->generation,(LPARAM)&s->result);
+            if (!cancelled(s)) ready = add_search_context(s);
+        }
     }
     BOOL ok = ready && !cancelled(s) && fetch(s);
     if (ok && s->count) ok = follow_up(s);
-    if (!ok && s->result.source_count) {
+    if (!ok && s->result.source_count && !s->result.error[0]) {
         wcscpy_s(s->result.error,DS_ERROR_SIZE,L"已找到资料，AI 归纳未完成。可先查看下方网页来源。");
     } else if (!ok && !s->result.error[0]) {
         wcscpy_s(s->result.error,DS_ERROR_SIZE,L"回复不完整，请检查网络并重试。");

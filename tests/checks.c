@@ -4,6 +4,7 @@
 #include <wchar.h>
 #include "chat.h"
 #include "voice.h"
+#include "speech_stream.h"
 #include "engine.h"
 #include "core/security.h"
 #include "view.h"
@@ -102,6 +103,7 @@ int RunChecks(void)
     free(bytes); free(back);
     CHECK(Chat_TestStream());
     CHECK(Voice_Test());
+    CHECK(SpeechStream_Test());
     CHECK(Ai_TestFormats());
     History h={0};
     for (int i=0;i<12;++i) Chat_Remember(&h,i<2?L"旧":L"新",L"答");
