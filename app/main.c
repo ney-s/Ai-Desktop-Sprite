@@ -20,7 +20,24 @@ static HFONT input_font;
 static View view;
 static History history;
 static BOOL composing;
-static ULONGLONG hint_until;
+enum {
+    PET_CLICK_TIMER=2, PET_EDGE_INSET=12, PET_BUBBLE_MS=4000,
+    PET_IDLE_MS=10*60*1000, PET_REMINDER_GAP_MS=30*60*1000
+};
+static struct {
+    POINT grab, start;
+    ULONGLONG click_at;
+    BOOL pressed, dragging, double_click, menu_open;
+} pet_input;
+static ULONGLONG pet_since, pet_hint_until, pet_time_until;
+static ULONGLONG pet_reminder_until, pet_next_reminder_at;
+static size_t pet_reminder_index;
+static BOOL pet_reminders=TRUE;
+static wchar_t pet_time[20];
+static const wchar_t *pet_reminder;
+
+static void pet_cancel_input(HWND hwnd);
+static void pet_tick(void);
 static wchar_t pending[2049];
 static wchar_t pressed_source[SEARCH_URL_SIZE];
 static VoiceTask *voice_task;
@@ -219,7 +236,10 @@ static void to_pet(void)
 {
     stop_voice();
     suppress_reply_voice=TRUE;
-    hint_until=GetTickCount64()+5500;
+    pet_since=GetTickCount64();
+    pet_hint_until=pet_since+PET_BUBBLE_MS;
+    pet_time_until=0;
+    pet_reminder_until=0;
     ShowWindow(chat,SW_HIDE);
     ShowWindow(pet,SW_SHOWNOACTIVATE);
     InvalidateRect(pet,NULL,FALSE);
@@ -494,7 +514,7 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
             voice_player=NULL;
             voice_status(VOICE_IDLE,NULL);
         }
-        if (IsWindowVisible(pet)) InvalidateRect(pet,NULL,FALSE);
+        if (IsWindowVisible(pet)) pet_tick();
         else if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
             RECT avatar={0,65,218,285};
             InvalidateRect(hwnd,&avatar,FALSE);
@@ -566,73 +586,260 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     return DefWindowProcW(hwnd,msg,w,l);
 }
 
+static BOOL pet_work_area(HMONITOR monitor, RECT *work)
+{
+    MONITORINFO info={0};
+    info.cbSize=sizeof(info);
+    if (!GetMonitorInfoW(monitor,&info)) return FALSE;
+    *work=info.rcWork;
+    return TRUE;
+}
+
+static int pet_clamp(int value,int first,int last)
+{
+    return max(first,min(value,last));
+}
+
+static POINT pet_position(const RECT *work,int width,int height,POINT requested,BOOL dock)
+{
+    int right=max(work->left,work->right-width);
+    int bottom=max(work->top,work->bottom-height);
+    POINT pos={pet_clamp(requested.x,work->left,right),
+               pet_clamp(requested.y,work->top,bottom)};
+    if (dock) {
+        int inset=min(PET_EDGE_INSET,(right-work->left)/2);
+        BOOL left=pos.x-work->left <= right-pos.x;
+        pos.x=left ? work->left+inset : right-inset;
+    }
+    return pos;
+}
+
+static void move_pet(HWND hwnd,const RECT *work,POINT requested,BOOL dock)
+{
+    RECT bounds;
+    if (!GetWindowRect(hwnd,&bounds)) return;
+    POINT pos=pet_position(work,bounds.right-bounds.left,bounds.bottom-bounds.top,requested,dock);
+    SetWindowPos(hwnd,HWND_TOPMOST,pos.x,pos.y,0,0,SWP_NOSIZE|SWP_NOACTIVATE);
+}
+
+static void constrain_pet(HWND hwnd)
+{
+    RECT work, bounds;
+    if (!GetWindowRect(hwnd,&bounds) ||
+        !pet_work_area(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&work)) return;
+    POINT pos={bounds.left,bounds.top};
+    move_pet(hwnd,&work,pos,FALSE);
+}
+
 static void reset_pet(HWND hwnd)
 {
+    RECT work, bounds;
+    if (!GetWindowRect(hwnd,&bounds) ||
+        !pet_work_area(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&work)) return;
+    POINT pos={work.right-(bounds.right-bounds.left)-PET_EDGE_INSET,
+               work.bottom-(bounds.bottom-bounds.top)-PET_EDGE_INSET};
+    move_pet(hwnd,&work,pos,FALSE);
+}
+
+static void pet_cancel_click(HWND hwnd)
+{
+    pet_input.click_at=0;
+    KillTimer(hwnd,PET_CLICK_TIMER);
+}
+
+static void pet_cancel_input(HWND hwnd)
+{
+    pet_cancel_click(hwnd);
+    pet_input.pressed=FALSE;
+    pet_input.dragging=FALSE;
+    pet_input.double_click=FALSE;
+    if (GetCapture()==hwnd) ReleaseCapture();
+}
+
+static void pet_show_time(HWND hwnd)
+{
+    if (!IsWindowVisible(hwnd)) return;
+    SYSTEMTIME time;
+    GetLocalTime(&time);
+    swprintf_s(pet_time,_countof(pet_time),L"现在 %02d:%02d",(int)time.wHour,(int)time.wMinute);
+    pet_time_until=GetTickCount64()+PET_BUBBLE_MS;
+    pet_reminder_until=0;
+    InvalidateRect(hwnd,NULL,FALSE);
+}
+
+static BOOL pet_reminder_due(ULONGLONG now,DWORD idle)
+{
+    return pet_reminders && !pet_input.pressed && !pet_input.click_at && !pet_input.menu_open &&
+        !view.busy && now>=pet_time_until && now>=pet_hint_until &&
+        now-pet_since>=PET_IDLE_MS && idle>=PET_IDLE_MS &&
+        now>=pet_next_reminder_at;
+}
+
+static void pet_tick(void)
+{
+    ULONGLONG now=GetTickCount64();
+    LASTINPUTINFO input={0};
+    input.cbSize=sizeof(input);
+    if (GetLastInputInfo(&input) && pet_reminder_due(now,GetTickCount()-input.dwTime)) {
+        static const wchar_t *const reminders[]={L"喝口水吧",L"起来活动一下"};
+        pet_reminder=reminders[pet_reminder_index++ % _countof(reminders)];
+        pet_reminder_until=now+PET_BUBBLE_MS;
+        pet_next_reminder_at=now+PET_REMINDER_GAP_MS;
+    }
+    InvalidateRect(pet,NULL,FALSE);
+}
+
+static const wchar_t *pet_bubble(ULONGLONG now)
+{
+    if (pet_input.dragging || pet_input.menu_open) return NULL;
+    if (now<pet_time_until) return pet_time;
+    if (view.busy) return L"小蓝正在回复…";
+    if (now<pet_hint_until) return L"单击查时间 · 双击聊天";
+    if (pet_reminders && now<pet_reminder_until) return pet_reminder;
+    return NULL;
+}
+
+static POINT pet_mouse_point(HWND hwnd,LPARAM l)
+{
+    POINT point={GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+    ClientToScreen(hwnd,&point);
+    return point;
+}
+
+static void pet_move_with_pointer(HWND hwnd,POINT cursor,BOOL dock)
+{
     RECT work;
-    SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-    SetWindowPos(hwnd,HWND_TOPMOST,work.right-PET_W-35,work.bottom-PET_H-36,
-        PET_W,PET_H,SWP_NOACTIVATE);
+    if (!pet_work_area(MonitorFromPoint(cursor,MONITOR_DEFAULTTONEAREST),&work)) return;
+    POINT pos={cursor.x-pet_input.grab.x,cursor.y-pet_input.grab.y};
+    move_pet(hwnd,&work,pos,dock);
+}
+
+static BOOL pet_drag_threshold(POINT cursor)
+{
+    return abs(cursor.x-pet_input.start.x)>max(4,GetSystemMetrics(SM_CXDRAG)/2) ||
+           abs(cursor.y-pet_input.start.y)>max(4,GetSystemMetrics(SM_CYDRAG)/2);
+}
+
+enum { PET_CHAT=1, PET_TIME, PET_RESET, PET_REMINDERS, PET_EXIT };
+
+static void pet_menu_command(HWND hwnd,int action)
+{
+    switch (action) {
+    case PET_CHAT: to_chat(); break;
+    case PET_TIME: pet_show_time(hwnd); break;
+    case PET_RESET: reset_pet(hwnd); break;
+    case PET_REMINDERS:
+        pet_reminders=!pet_reminders;
+        pet_reminder_until=0;
+        InvalidateRect(hwnd,NULL,FALSE);
+        break;
+    case PET_EXIT: PostMessageW(chat,WM_CLOSE,0,0); break;
+    }
+}
+
+static void pet_menu(HWND hwnd,POINT point)
+{
+    pet_cancel_input(hwnd);
+    HMENU menu=CreatePopupMenu();
+    if (!menu) return;
+    pet_input.menu_open=TRUE;
+    pet_reminder_until=0;
+    InvalidateRect(hwnd,NULL,FALSE);
+    AppendMenuW(menu,MF_STRING,PET_CHAT,L"和小蓝聊天");
+    AppendMenuW(menu,MF_STRING,PET_TIME,L"查看时间");
+    AppendMenuW(menu,MF_STRING,PET_RESET,L"回到右下角");
+    AppendMenuW(menu,MF_STRING | (pet_reminders ? MF_CHECKED : MF_UNCHECKED),
+                PET_REMINDERS,L"空闲提醒");
+    AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+    AppendMenuW(menu,MF_STRING,PET_EXIT,L"退出精灵");
+    SetForegroundWindow(hwnd);
+    int action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,hwnd,NULL);
+    PostMessageW(hwnd,WM_NULL,0,0);
+    DestroyMenu(menu);
+    pet_input.menu_open=FALSE;
+    pet_menu_command(hwnd,action);
+    InvalidateRect(hwnd,NULL,FALSE);
 }
 
 static LRESULT CALLBACK pet_proc(HWND hwnd,UINT msg,WPARAM w,LPARAM l)
 {
-    static POINT grab;
-    static BOOL dragging;
     switch (msg) {
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         HDC dc=BeginPaint(hwnd,&ps);
-        View_Pet(dc,GetTickCount64()<hint_until,view.busy);
+        View_Pet(dc,pet_bubble(GetTickCount64()));
         EndPaint(hwnd,&ps);
         return 0;
     }
     case WM_LBUTTONDOWN:
-        grab.x=GET_X_LPARAM(l); grab.y=GET_Y_LPARAM(l);
+    case WM_LBUTTONDBLCLK:
+        pet_cancel_click(hwnd);
+        pet_reminder_until=0;
+        pet_input.grab=(POINT){GET_X_LPARAM(l),GET_Y_LPARAM(l)};
+        pet_input.start=pet_mouse_point(hwnd,l);
+        pet_input.double_click=msg==WM_LBUTTONDBLCLK;
+        pet_input.dragging=FALSE;
+        pet_input.pressed=TRUE;
         SetCapture(hwnd);
-        dragging=FALSE;
         return 0;
     case WM_MOUSEMOVE:
-        if (GetCapture()==hwnd && (w & MK_LBUTTON)) {
-            POINT pt;
-            GetCursorPos(&pt);
-            if (abs(GET_X_LPARAM(l)-grab.x)>4 || abs(GET_Y_LPARAM(l)-grab.y)>4) dragging=TRUE;
-            if (dragging) {
-                RECT work;
-                MONITORINFO m={0}; m.cbSize=sizeof(m);
-                GetMonitorInfoW(MonitorFromPoint(pt,MONITOR_DEFAULTTONEAREST),&m);
-                work=m.rcWork;
-                int x=max(work.left-50,min(pt.x-grab.x,work.right-PET_W+50));
-                int y=max(work.top-45,min(pt.y-grab.y,work.bottom-PET_H+10));
-                SetWindowPos(hwnd,HWND_TOPMOST,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE);
+        if (pet_input.pressed && GetCapture()==hwnd && (w & MK_LBUTTON)) {
+            POINT cursor=pet_mouse_point(hwnd,l);
+            if (!pet_input.dragging && pet_drag_threshold(cursor)) {
+                pet_input.dragging=TRUE;
+                SetForegroundWindow(hwnd);
             }
+            if (pet_input.dragging) pet_move_with_pointer(hwnd,cursor,FALSE);
         }
         return 0;
     case WM_LBUTTONUP:
-        if (GetCapture()==hwnd) {
-            ReleaseCapture();
-            if (!dragging) to_chat();
+        if (pet_input.pressed && GetCapture()==hwnd) {
+            POINT cursor=pet_mouse_point(hwnd,l);
+            BOOL dragging=pet_input.dragging || pet_drag_threshold(cursor);
+            BOOL double_click=pet_input.double_click;
+            pet_cancel_input(hwnd);
+            if (dragging) pet_move_with_pointer(hwnd,cursor,TRUE);
+            else if (double_click) to_chat();
+            else {
+                UINT delay=GetDoubleClickTime();
+                pet_input.click_at=GetTickCount64()+delay;
+                if (!SetTimer(hwnd,PET_CLICK_TIMER,delay,NULL)) pet_input.click_at=0;
+            }
+            InvalidateRect(hwnd,NULL,FALSE);
         }
         return 0;
-    case WM_RBUTTONUP: {
-        POINT pt;
-        GetCursorPos(&pt);
-        HMENU menu=CreatePopupMenu();
-        AppendMenuW(menu,MF_STRING,1,L"和小蓝聊天");
-        AppendMenuW(menu,MF_STRING,2,L"回到右下角");
-        AppendMenuW(menu,MF_STRING,3,L"退出精灵");
-        SetForegroundWindow(hwnd);
-        int action=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,pt.x,pt.y,0,hwnd,NULL);
-        DestroyMenu(menu);
-        if (action==1) to_chat();
-        if (action==2) reset_pet(hwnd);
-        if (action==3) PostMessageW(chat,WM_CLOSE,0,0);
+    case WM_TIMER:
+        if (w==PET_CLICK_TIMER) {
+            if (pet_input.click_at && GetTickCount64()>=pet_input.click_at) {
+                pet_cancel_click(hwnd);
+                if (!pet_input.pressed && !pet_input.menu_open) pet_show_time(hwnd);
+            }
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        if (pet_input.pressed && (HWND)l!=hwnd) pet_cancel_input(hwnd);
         return 0;
-    }
+    case WM_CANCELMODE:
+        pet_cancel_input(hwnd);
+        return 0;
+    case WM_SHOWWINDOW:
+        if (!w) pet_cancel_input(hwnd);
+        break;
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+        constrain_pet(hwnd);
+        return 0;
+    case WM_RBUTTONUP:
+        pet_menu(hwnd,pet_mouse_point(hwnd,l));
+        return 0;
     case WM_CLOSE: PostMessageW(chat,WM_CLOSE,0,0); return 0;
     }
     return DefWindowProcW(hwnd,msg,w,l);
 }
+
 
 static BOOL create_windows(HINSTANCE instance, BOOL test_mode)
 {
@@ -647,6 +854,7 @@ static BOOL create_windows(HINSTANCE instance, BOOL test_mode)
     if (!RegisterClassW(&wc)) return FALSE;
     wc.lpszClassName=pet_class;
     wc.lpfnWndProc=pet_proc;
+    wc.style=CS_DBLCLKS;
     if (!RegisterClassW(&wc)) return FALSE;
 
     DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN;
@@ -654,7 +862,7 @@ static BOOL create_windows(HINSTANCE instance, BOOL test_mode)
     AdjustWindowRect(&r,style,FALSE);
     int width=r.right-r.left, height=r.bottom-r.top;
     SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-    chat=CreateWindowW(chat_class,L"AI 桌面精灵 · 小蓝 1.5",style,
+    chat=CreateWindowW(chat_class,L"AI 桌面精灵 · 小蓝 v1.51",style,
         max(work.left,(work.left+work.right-width)/2),max(work.top,(work.top+work.bottom-height)/2),
         width,height,NULL,NULL,instance,NULL);
     if (!chat) return FALSE;
@@ -738,6 +946,94 @@ static BOOL check_transcript_draft(void)
 }
 
 /* 冒烟测试与正常输入使用同一套窗口消息和网络接口。 */
+static BOOL check_pet_position_and_reminders(void)
+{
+    const RECT work={-1280,32,-16,1024};
+    POINT wanted={-2000,780};
+    POINT pos=pet_position(&work,PET_W,PET_H,wanted,TRUE);
+    if (pos.x!=work.left+PET_EDGE_INSET || pos.y!=work.bottom-PET_H) return FALSE;
+    wanted=(POINT){-100,140};
+    pos=pet_position(&work,PET_W,PET_H,wanted,TRUE);
+    if (pos.x!=work.right-PET_W-PET_EDGE_INSET || pos.y!=140) return FALSE;
+    wanted=(POINT){-100,0};
+    pos=pet_position(&work,PET_W,PET_H,wanted,FALSE);
+    if (pos.x!=work.right-PET_W || pos.y!=work.top) return FALSE;
+
+    const ULONGLONG now=GetTickCount64()+PET_IDLE_MS+1000;
+    pet_since=now-PET_IDLE_MS;
+    if (pet_reminder_due(now,PET_IDLE_MS-1) || !pet_reminder_due(now,PET_IDLE_MS))
+        return FALSE;
+    pet_next_reminder_at=now+PET_REMINDER_GAP_MS;
+    if (pet_reminder_due(pet_next_reminder_at-1,PET_IDLE_MS) ||
+        !pet_reminder_due(pet_next_reminder_at,PET_IDLE_MS)) return FALSE;
+    pet_reminders=FALSE;
+    if (pet_reminder_due(pet_next_reminder_at,PET_IDLE_MS)) return FALSE;
+    pet_reminders=TRUE;
+    pet_next_reminder_at=0;
+    return TRUE;
+}
+
+static int check_pet_ui(void)
+{
+    const LPARAM hit=MAKELPARAM(100,100);
+    const wchar_t *draft=L"这句还没发送";
+    int rounds=history.count, bubbles=view.count;
+    SetWindowTextW(edit,draft);
+    to_pet();
+    UpdateWindow(pet);
+    if (!IsWindowVisible(pet) || IsWindowVisible(chat)) return 18;
+
+    SendMessageW(pet,WM_LBUTTONDOWN,MK_LBUTTON,hit);
+    SendMessageW(pet,WM_LBUTTONUP,0,hit);
+    if (!pet_input.click_at || pet_time_until) return 29;
+    pet_input.click_at=GetTickCount64();
+    SendMessageW(pet,WM_TIMER,PET_CLICK_TIMER,0);
+    if (pet_input.click_at || GetTickCount64()>=pet_time_until ||
+        wcsncmp(pet_time,L"现在 ",3) || IsWindowVisible(chat) || !IsWindowVisible(pet))
+        return 30;
+
+    pet_time_until=0;
+    SendMessageW(pet,WM_LBUTTONDOWN,MK_LBUTTON,hit);
+    SendMessageW(pet,WM_CANCELMODE,0,0);
+    SendMessageW(pet,WM_LBUTTONUP,0,hit);
+    if (pet_input.pressed || pet_input.click_at) return 31;
+
+    RECT work,bounds;
+    GetWindowRect(pet,&bounds);
+    if (!pet_work_area(MonitorFromWindow(pet,MONITOR_DEFAULTTONEAREST),&work)) return 32;
+    POINT drop={work.left+30,work.top+150};
+    ScreenToClient(pet,&drop);
+    SendMessageW(pet,WM_LBUTTONDOWN,MK_LBUTTON,hit);
+    SendMessageW(pet,WM_LBUTTONUP,0,MAKELPARAM(drop.x,drop.y));
+    GetWindowRect(pet,&bounds);
+    if (bounds.left!=work.left+PET_EDGE_INSET || bounds.top!=work.top+50 ||
+        pet_input.click_at || pet_time_until || IsWindowVisible(chat)) return 32;
+
+    pet_menu_command(pet,PET_RESET);
+    GetWindowRect(pet,&bounds);
+    if (bounds.right!=work.right-PET_EDGE_INSET || bounds.bottom!=work.bottom-PET_EDGE_INSET)
+        return 33;
+    pet_menu_command(pet,PET_TIME);
+    if (GetTickCount64()>=pet_time_until || IsWindowVisible(chat)) return 34;
+
+    pet_time_until=0;
+    SendMessageW(pet,WM_LBUTTONDOWN,MK_LBUTTON,hit);
+    SendMessageW(pet,WM_LBUTTONUP,0,hit);
+    if (!pet_input.click_at) return 35;
+    SendMessageW(pet,WM_LBUTTONDBLCLK,MK_LBUTTON,hit);
+    if (pet_input.click_at || IsWindowVisible(chat)) return 35;
+    SendMessageW(pet,WM_LBUTTONUP,0,hit);
+    SendMessageW(pet,WM_TIMER,PET_CLICK_TIMER,0);
+    wchar_t actual[32];
+    GetWindowTextW(edit,actual,_countof(actual));
+    if (!IsWindowVisible(chat) || IsWindowVisible(pet) || wcscmp(actual,draft) ||
+        view.count!=bubbles || history.count!=rounds || pet_time_until) return 19;
+    SetWindowTextW(edit,L"");
+    return check_pet_position_and_reminders() ? 0 : 36;
+}
+
+
+
 static int check_ui(BOOL online, BOOL search)
 {
     UpdateWindow(chat);
@@ -774,12 +1070,8 @@ static int check_ui(BOOL online, BOOL search)
             if (last->sources[i].title[0] && SearchSource_IsWebUrl(last->sources[i].url)) found = TRUE;
         if (!found) return 21;
     }
-    SendMessageW(chat,WM_LBUTTONUP,0,MAKELPARAM(712,35));
-    UpdateWindow(pet);
-    if (!IsWindowVisible(pet) || IsWindowVisible(chat)) return 18;
-    SendMessageW(pet,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(100,100));
-    SendMessageW(pet,WM_LBUTTONUP,0,MAKELPARAM(100,100));
-    if (!IsWindowVisible(chat) || IsWindowVisible(pet)) return 19;
+    int pet_check=check_pet_ui();
+    if (pet_check) return pet_check;
     if (!online && !check_source_rows()) return 22;
     if (!online && !check_transcript_draft()) return 23;
     if (!online && !Ai_CheckSettings(chat)) return 27;

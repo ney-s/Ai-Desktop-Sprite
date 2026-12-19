@@ -433,7 +433,7 @@ void View_Chat(HDC dc, View *v)
     SetWorkingImage(NULL);
 }
 
-void View_Pet(HDC dc, BOOL hint, BOOL busy)
+void View_Pet(HDC dc, const wchar_t *message)
 {
     static IMAGE pet(PET_W,PET_H);
     SetWorkingImage(&pet);
@@ -442,11 +442,13 @@ void View_Pet(HDC dc, BOOL hint, BOOL busy)
     setorigin(-9,-12);
     DrawIdleSprite(GetTickCount64());
     setorigin(0,0);
-    if (hint || busy) {
-        box(7,5,186,40,14,white);
-        const wchar_t *s=busy ? L"小蓝正在回复…" : L"单击聊天 · 右键菜单";
+    if (message && *message) {
+        box(7,5,186,38,14,white);
+        setfillcolor(white);
+        const POINT tail[]={{93,40},{107,40},{100,49}};
+        solidpolygon(tail,_countof(tail));
         font(16,blue,600);
-        outtextxy((PET_W-textwidth(s))/2,15,s);
+        outtextxy((PET_W-textwidth(message))/2,15,message);
     }
     BitBlt(dc,0,0,PET_W,PET_H,GetImageHDC(&pet),0,0,SRCCOPY);
     SetWorkingImage(NULL);

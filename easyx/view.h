@@ -37,7 +37,7 @@ extern "C" {
 int View_Hit(int x, int y);
 const SearchSource *View_SourceAt(const View *view, int x, int y);
 void View_Chat(HDC dc, View *view);
-void View_Pet(HDC dc, BOOL hint, BOOL busy);
+void View_Pet(HDC dc, const wchar_t *message);
 #ifdef __cplusplus
 }
 #endif
