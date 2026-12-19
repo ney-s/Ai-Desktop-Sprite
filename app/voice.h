@@ -13,13 +13,16 @@ typedef struct {
     char *pcm;
     size_t pcm_size;
     DWORD sample_rate;
-    BOOL shortened;
+    BOOL shortened, local;
     wchar_t error[DS_ERROR_SIZE];
 } VoiceResult;
 
 /* Window callbacks are synchronous. VOICE_DONE passes a VoiceResult valid until the handler returns. */
 VoiceTask *Voice_Record(HWND owner, AiProvider provider);
 VoiceTask *Voice_Synthesize(HWND owner, const wchar_t *reply, AiProvider provider);
+VoiceTask *Voice_SynthesizeLocal(HWND owner, const wchar_t *reply);
+BOOL Voice_LocalOnly(void);
+BOOL Voice_SaveLocalOnly(BOOL local_only);
 void Voice_FinishRecording(VoiceTask *task);
 void Voice_Cancel(VoiceTask *task);
 

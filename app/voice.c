@@ -1,4 +1,5 @@
 #include "voice.h"
+#include "voice_sapi.h"
 #include <mmsystem.h>
 #include <process.h>
 #include <stdint.h>
@@ -14,7 +15,7 @@ struct VoiceTask {
     HWND owner;
     HANDLE cancel, finish;
     wchar_t *speech;
-    BOOL shortened;
+    BOOL shortened, local;
 };
 
 struct VoicePlayer {
@@ -238,8 +239,10 @@ static unsigned __stdcall voice_worker(void *context)
     VoiceResult result = {0};
     if (task->speech) {
         result.shortened = task->shortened;
-        Ai_Synthesize(&task->connection,task->speech,task->cancel,&result.pcm,
-                      &result.pcm_size,&result.sample_rate,result.error);
+        result.local = task->local;
+        if (task->local) Voice_SynthesizeSapi(task->speech,task->cancel,&result);
+        else Ai_Synthesize(&task->connection,task->speech,task->cancel,&result.pcm,
+                           &result.pcm_size,&result.sample_rate,result.error);
     } else {
         size_t size = 0;
         char *wav = capture_wav(task,&size,result.error);
@@ -260,12 +263,13 @@ static unsigned __stdcall voice_worker(void *context)
     return 0;
 }
 
-static VoiceTask *start_task(HWND owner, const wchar_t *speech, AiProvider provider)
+static VoiceTask *start_task(HWND owner, const wchar_t *speech, AiProvider provider, BOOL local)
 {
     VoiceTask *task = calloc(1,sizeof(*task));
     if (!task) return NULL;
     task->owner = owner;
-    if (!Ai_Load(provider,&task->connection)) { free_task(task); return NULL; }
+    task->local = local;
+    if (!local && !Ai_Load(provider,&task->connection)) { free_task(task); return NULL; }
     task->cancel = CreateEventW(NULL,TRUE,FALSE,NULL);
     if (speech) task->speech = spoken_text(speech,&task->shortened);
     else task->finish = CreateEventW(NULL,TRUE,FALSE,NULL);
@@ -282,10 +286,31 @@ static VoiceTask *start_task(HWND owner, const wchar_t *speech, AiProvider provi
     return task;
 }
 
-VoiceTask *Voice_Record(HWND owner, AiProvider provider) { return start_task(owner,NULL,provider); }
+VoiceTask *Voice_Record(HWND owner, AiProvider provider) { return start_task(owner,NULL,provider,FALSE); }
 VoiceTask *Voice_Synthesize(HWND owner, const wchar_t *reply, AiProvider provider)
 {
-    return start_task(owner,reply,provider);
+    return start_task(owner,reply,provider,FALSE);
+}
+
+VoiceTask *Voice_SynthesizeLocal(HWND owner, const wchar_t *reply)
+{
+    return start_task(owner,reply,AI_DEEPSEEK,TRUE);
+}
+
+static const wchar_t voice_settings[]=L"Software\\AISprite";
+
+BOOL Voice_LocalOnly(void)
+{
+    DWORD value=0, size=sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER,voice_settings,L"VoiceLocalOnly",RRF_RT_REG_DWORD,
+                        NULL,&value,&size)==ERROR_SUCCESS && value==1;
+}
+
+BOOL Voice_SaveLocalOnly(BOOL local_only)
+{
+    DWORD value=local_only ? 1 : 0;
+    return RegSetKeyValueW(HKEY_CURRENT_USER,voice_settings,L"VoiceLocalOnly",REG_DWORD,
+                           &value,sizeof(value))==ERROR_SUCCESS;
 }
 
 void Voice_FinishRecording(VoiceTask *task)

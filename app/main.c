@@ -45,7 +45,10 @@ static VoiceTask *voice_task;
 static VoicePlayer *voice_player;
 static VoiceResult ready_speech;
 static SpeechStream speech_stream;
-static BOOL speech_task;
+static wchar_t speech_segment[SPEECH_SEGMENT_LIMIT+1];
+static ULONGLONG cloud_speech_due;
+static BOOL speech_task, speech_task_local, speech_local_only;
+static BOOL use_local_speech, manual_speech, speech_fell_back;
 static BOOL suppress_reply_voice, voice_notice[AI_PROVIDER_COUNT], settings_open;
 static HANDLE chat_cancel;
 static WPARAM chat_generation;
@@ -107,6 +110,11 @@ static void stop_voice(void)
     free(ready_speech.pcm);
     ZeroMemory(&ready_speech,sizeof(ready_speech));
     ZeroMemory(&speech_stream,sizeof(speech_stream));
+    speech_segment[0]=0;
+    cloud_speech_due=0;
+    speech_task_local=FALSE;
+    manual_speech=FALSE;
+    speech_fell_back=FALSE;
     if (voice_task) {
         Voice_Cancel(voice_task);
         if (view.voice_phase==VOICE_RECORDING || view.voice_phase==VOICE_FINISHING ||
@@ -120,45 +128,78 @@ static void stop_voice(void)
     voice_status(VOICE_IDLE,NULL);
 }
 
+static void speech_failure(const wchar_t *message)
+{
+    suppress_reply_voice=TRUE;
+    cloud_speech_due=0;
+    speech_segment[0]=0;
+    voice_status(voice_player ? VOICE_PLAYING : VOICE_IDLE,message);
+}
+
+static BOOL begin_segment(BOOL local)
+{
+    voice_task=local ? Voice_SynthesizeLocal(chat,speech_segment) :
+        Voice_Synthesize(chat,speech_segment,provider);
+    speech_task=voice_task!=NULL;
+    speech_task_local=speech_task && local;
+    cloud_speech_due=speech_task && !local ? GetTickCount64()+5000 : 0;
+    return speech_task;
+}
+
+static void fallback_to_local(void)
+{
+    if (voice_task) Voice_Cancel(voice_task);
+    voice_task=NULL;
+    cloud_speech_due=0;
+    use_local_speech=TRUE;
+    speech_fell_back=TRUE;
+    if (begin_segment(TRUE))
+        voice_status(voice_player ? VOICE_PLAYING : VOICE_TTS,L"云端语音不可用，已切换到本地播报");
+    else speech_failure(L"无法启动本地语音，文字仍可查看。");
+}
+
+static void check_cloud_speech_timeout(ULONGLONG now)
+{
+    if (speech_task && cloud_speech_due && now>=cloud_speech_due)
+        fallback_to_local();
+}
+
 static BOOL start_speech_playback(VoiceResult *result)
 {
     voice_player=Voice_Play(result->pcm,result->pcm_size,result->sample_rate,result->error);
     if (!voice_player) {
         stop_voice();
-        voice_status(VOICE_IDLE,L"无法播放语音，文字回复仍可查看。");
+        voice_status(VOICE_IDLE,L"无法播放语音，请检查扬声器。文字仍可查看。");
         return FALSE;
     }
     result->pcm=NULL;
-    voice_status(VOICE_PLAYING,speech_stream.limited ? L"播报中 · 最多朗读前 5000 字符" :
-        L"播报中 · 可点击「停止播报」");
+    voice_status(VOICE_PLAYING,result->local ?
+        (speech_fell_back ? L"本地播报中 · 云端语音不可用" : L"本地播报中 · 可点击「停止播报」") :
+        L"云端播报中 · 可点击「停止播报」");
     return TRUE;
 }
 
 static void advance_speech(void)
 {
-    if (suppress_reply_voice || !view.autoplay || settings_open || !IsWindowVisible(chat))
-        return;
+    if (suppress_reply_voice || (!view.autoplay && !manual_speech) ||
+        settings_open || !IsWindowVisible(chat)) return;
     if (!voice_player && ready_speech.pcm && !start_speech_playback(&ready_speech))
         return;
-    if (!voice_task && !ready_speech.pcm) {
-        wchar_t segment[SPEECH_SEGMENT_LIMIT+1];
-        if (SpeechStream_Next(&speech_stream,segment)) {
-            voice_task=Voice_Synthesize(chat,segment,provider);
-            if (!voice_task) {
-                stop_voice();
-                voice_status(VOICE_IDLE,L"无法启动语音合成，文字回复仍可查看。");
-                return;
-            }
-            speech_task=TRUE;
+    if (!voice_task && !ready_speech.pcm && SpeechStream_Next(&speech_stream,speech_segment)) {
+        if (!begin_segment(use_local_speech)) {
+            if (!use_local_speech) fallback_to_local();
+            else speech_failure(L"无法启动本地语音，文字仍可查看。");
+            return;
         }
     }
-    if (!voice_player && voice_task && speech_task)
-        voice_status(VOICE_TTS,L"正在生成播报…");
+    if (!voice_player && voice_task && speech_task && view.voice_phase!=VOICE_TTS)
+        voice_status(VOICE_TTS,speech_task_local ?
+            (speech_fell_back ? L"云端语音不可用，已切换到本地播报" : L"正在生成本地语音…") :
+            L"正在生成云端语音…");
     else if (!voice_player && !voice_task &&
              (view.voice_phase==VOICE_PLAYING || view.voice_phase==VOICE_TTS))
         voice_status(VOICE_IDLE,NULL);
 }
-
 
 
 static void press_voice_button(void)
@@ -233,9 +274,15 @@ static void finish_voice(VoiceTask *task, VoiceResult *result)
     if (speech_task) {
         speech_task=FALSE;
         if (suppress_reply_voice) return;
+        if (!speech_task_local && (!result->pcm ||
+            (cloud_speech_due && GetTickCount64()>=cloud_speech_due))) {
+            fallback_to_local();
+            return;
+        }
+        cloud_speech_due=0;
+        speech_segment[0]=0;
         if (!result->pcm) {
-            stop_voice();
-            voice_status(VOICE_IDLE,*result->error ? result->error : L"无法生成语音，文字回复仍可查看。");
+            speech_failure(*result->error ? result->error : L"无法生成本地语音，文字仍可查看。");
             return;
         }
         ready_speech=*result;
@@ -350,6 +397,91 @@ static void copy_reply(void)
     free(s);
 }
 
+enum { TEXT_COPY=1, TEXT_READ_DRAFT, TEXT_READ_REPLY, TEXT_CLOUD_FIRST, TEXT_LOCAL_ONLY };
+
+static const wchar_t *latest_reply_body(void)
+{
+    for (int i=view.count-1;i>0;--i)
+        if (view.items[i].kind==BOT && view.items[i].text && *view.items[i].text)
+            return view.items[i].text;
+    return NULL;
+}
+
+static void read_text_locally(const wchar_t *text)
+{
+    if (recording_input() || view.voice_phase==VOICE_STOPPING || view.busy) return;
+    if (!text || !text[wcsspn(text,L" \t\r\n")]) {
+        voice_status(view.voice_phase,L"没有可朗读的文字。");
+        return;
+    }
+    stop_voice();
+    manual_speech=TRUE;
+    use_local_speech=TRUE;
+    suppress_reply_voice=FALSE;
+    SpeechStream_Append(&speech_stream,text);
+    speech_stream.finished=TRUE;
+    advance_speech();
+    if (!suppress_reply_voice && !voice_task && !voice_player)
+        voice_status(VOICE_IDLE,L"没有可朗读的文字。");
+}
+
+static void text_command(int command)
+{
+    switch (command) {
+    case TEXT_COPY:
+        copy_reply();
+        break;
+    case TEXT_READ_DRAFT: {
+        if (composing) return;
+        wchar_t draft[2049];
+        GetWindowTextW(edit,draft,_countof(draft));
+        read_text_locally(draft);
+        break;
+    }
+    case TEXT_READ_REPLY:
+        read_text_locally(latest_reply_body());
+        break;
+    case TEXT_CLOUD_FIRST:
+    case TEXT_LOCAL_ONLY: {
+        BOOL local_only=command==TEXT_LOCAL_ONLY;
+        if (local_only==speech_local_only) return;
+        if (!Voice_SaveLocalOnly(local_only)) {
+            voice_status(view.voice_phase,L"无法保存播报方式。");
+            return;
+        }
+        speech_local_only=local_only;
+        if (!recording_input() && view.voice_phase!=VOICE_STOPPING) {
+            stop_voice();
+            voice_status(VOICE_IDLE,local_only ? L"播报方式：仅本地" : L"播报方式：云端优先");
+        }
+        break;
+    }
+    }
+}
+
+static void show_text_menu(void)
+{
+    HMENU menu=CreatePopupMenu();
+    if (!menu) return;
+    UINT readable=MF_STRING;
+    if (recording_input() || view.voice_phase==VOICE_STOPPING) readable|=MF_GRAYED;
+    AppendMenuW(menu,MF_STRING,TEXT_COPY,L"复制最近回复");
+    AppendMenuW(menu,readable,TEXT_READ_DRAFT,L"用本地语音朗读输入框");
+    AppendMenuW(menu,readable,TEXT_READ_REPLY,L"用本地语音朗读最近回复");
+    AppendMenuW(menu,MF_SEPARATOR,0,NULL);
+    AppendMenuW(menu,MF_STRING | (speech_local_only ? MF_UNCHECKED : MF_CHECKED),
+                TEXT_CLOUD_FIRST,L"播报方式：云端优先");
+    AppendMenuW(menu,MF_STRING | (speech_local_only ? MF_CHECKED : MF_UNCHECKED),
+                TEXT_LOCAL_ONLY,L"播报方式：仅本地");
+    POINT anchor={899,581};
+    ClientToScreen(chat,&anchor);
+    int command=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTALIGN|TPM_BOTTOMALIGN,
+                              anchor.x,anchor.y,0,chat,NULL);
+    DestroyMenu(menu);
+    text_command(command);
+}
+
+
 static void send_text(const wchar_t *shortcut)
 {
     if (view.busy || composing || recording_input() || view.voice_phase==VOICE_STOPPING) return;
@@ -363,6 +495,7 @@ static void send_text(const wchar_t *shortcut)
     if (!n) { SetFocus(edit); return; }
     stop_voice();
     suppress_reply_voice=!view.autoplay;
+    use_local_speech=speech_local_only || !view.has_key;
     if (!shortcut) SetWindowTextW(edit,L"");
     add(USER_MSG,p);
     view.busy=TRUE;
@@ -411,7 +544,7 @@ static void handle_button(int button)
     if (button==BTN_VOICE) { press_voice_button(); return; }
     if (button==BTN_AUTOPLAY) {
         view.autoplay=!view.autoplay;
-        if (!view.autoplay && (view.busy || speech_task || voice_player || ready_speech.pcm) &&
+        if (!view.autoplay && !manual_speech && (view.busy || speech_task || voice_player || ready_speech.pcm) &&
             !recording_input() && view.voice_phase!=VOICE_STOPPING) stop_voice();
         refresh();
         return;
@@ -450,7 +583,7 @@ static void handle_button(int button)
     case BTN_NOTE: send_text(L"打开记事本"); break;
     case BTN_HELP: send_text(L"/帮助"); break;
     case BTN_SEND: send_text(NULL); break;
-    case BTN_COPY: copy_reply(); break;
+    case BTN_COPY: show_text_menu(); break;
     case BTN_SEARCH:
         if (!view.has_key) { handle_button(BTN_SETTINGS); break; }
         if (view.has_key) {
@@ -577,10 +710,14 @@ static LRESULT CALLBACK chat_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l)
     case WM_MOUSELEAVE: view.hover=0; refresh(); return 0;
     case WM_SETFOCUS: if (edit) SetFocus(edit); return 0;
     case WM_TIMER:
+        check_cloud_speech_timeout(GetTickCount64());
         if (voice_player && Voice_PlaybackFinished(voice_player)) {
             Voice_StopPlayback(voice_player);
             voice_player=NULL;
-            advance_speech();
+            if (suppress_reply_voice) {
+                view.voice_phase=VOICE_IDLE;
+                refresh();
+            } else advance_speech();
         }
         if (IsWindowVisible(pet)) pet_tick();
         else if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
@@ -940,7 +1077,7 @@ static BOOL create_windows(HINSTANCE instance, BOOL test_mode)
     AdjustWindowRect(&r,style,FALSE);
     int width=r.right-r.left, height=r.bottom-r.top;
     SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-    chat=CreateWindowW(chat_class,L"AI 桌面精灵 · 小蓝 v1.5.2",style,
+    chat=CreateWindowW(chat_class,L"AI 桌面精灵 · 小蓝 v1.5.3",style,
         max(work.left,(work.left+work.right-width)/2),max(work.top,(work.top+work.bottom-height)/2),
         width,height,NULL,NULL,instance,NULL);
     if (!chat) return FALSE;
@@ -1195,12 +1332,84 @@ static BOOL service_test_events(void)
     return TRUE;
 }
 
+static BOOL wait_for_local_playback(void)
+{
+    ULONGLONG deadline=GetTickCount64()+18000;
+    while (GetTickCount64()<deadline) {
+        if (voice_player && wcsstr(view.voice_hint,L"本地播报中")) return TRUE;
+        if (!voice_task && !ready_speech.pcm) return FALSE;
+        if (!service_test_events()) return FALSE;
+    }
+    return FALSE;
+}
+
+/* This exercise never dispatches a cloud task. Synthetic results emulate the
+   errors, while the local queue uses the real SAPI and waveOut paths. */
+static int check_local_voice(void)
+{
+    const wchar_t *sample=L"你好，我是小蓝。这句话由 Windows 本地语音朗读。";
+    wchar_t draft[128];
+    int before=view.count, rounds=history.count;
+    view.has_key=FALSE;
+    view.autoplay=FALSE;
+    SetWindowTextW(edit,sample);
+    text_command(TEXT_READ_DRAFT);
+    if (!wait_for_local_playback()) return 50;
+    GetWindowTextW(edit,draft,_countof(draft));
+    if (wcscmp(draft,sample) || view.count!=before || history.count!=rounds ||
+        !manual_speech || !use_local_speech || cloud_speech_due) return 51;
+    press_voice_button();
+    if (voice_task || voice_player || ready_speech.pcm || !suppress_reply_voice) return 52;
+
+    add(BOT,L"这是一段已有的回复。");
+    text_command(TEXT_READ_REPLY);
+    if (!wait_for_local_playback()) return 53;
+    VoicePlayer *previous=voice_player;
+    VoiceResult failed={0};
+    VoiceTask *synthetic=(VoiceTask *)&failed;
+    wcscpy_s(speech_segment,_countof(speech_segment),L"云端失败后，本地继续播报这一句。");
+    voice_task=synthetic;
+    speech_task=TRUE;
+    speech_task_local=FALSE;
+    use_local_speech=FALSE;
+    cloud_speech_due=GetTickCount64()+5000;
+    SendMessageW(chat,VOICE_DONE,(WPARAM)synthetic,(LPARAM)&failed);
+    if (voice_player!=previous || !speech_fell_back || !speech_task_local ||
+        wcscmp(speech_segment,L"云端失败后，本地继续播报这一句。")) return 54;
+
+    VoiceTask *retry=voice_task;
+    SendMessageW(chat,VOICE_DONE,(WPARAM)synthetic,(LPARAM)&failed);
+    if (voice_task!=retry || !wait_for_local_playback()) return 55;
+    stop_voice();
+
+    manual_speech=TRUE;
+    suppress_reply_voice=FALSE;
+    use_local_speech=FALSE;
+    wcscpy_s(speech_segment,_countof(speech_segment),L"超过等待时间后，本地接着读。");
+    /* A real cancellable local worker stands in for the slow cloud worker.
+       It cannot publish a callback synchronously on this window thread. */
+    voice_task=Voice_SynthesizeLocal(chat,speech_segment);
+    if (!voice_task) return 56;
+    VoiceTask *slow=voice_task;
+    speech_task=TRUE;
+    speech_task_local=FALSE;
+    cloud_speech_due=GetTickCount64();
+    check_cloud_speech_timeout(cloud_speech_due);
+    if (!voice_task || voice_task==slow || !speech_fell_back || cloud_speech_due ||
+        !speech_task_local || wcscmp(speech_segment,L"超过等待时间后，本地接着读。")) return 56;
+    if (!wait_for_local_playback()) return 57;
+    stop_voice();
+    return voice_task || voice_player || ready_speech.pcm ? 58 : 0;
+}
+
+
 /* A real TTS request with controlled text arrival, keeping text in flight
    until the first sentence has started playing. */
 static int check_stream_voice(void)
 {
     if (!view.has_key) return 12;
     view.autoplay=TRUE;
+    use_local_speech=FALSE;
     suppress_reply_voice=FALSE;
     add(USER_MSG,L"分句播报测试");
     add(BOT,L"");
@@ -1212,7 +1421,7 @@ static int check_stream_voice(void)
     ULONGLONG deadline=GetTickCount64()+45000;
     while (!voice_player && voice_task && GetTickCount64()<deadline)
         if (!service_test_events()) return 13;
-    if (!voice_player || !view.busy) { stop_generation(); return 43; }
+    if (!voice_player || !view.busy || speech_fell_back) { stop_generation(); return 43; }
     SendMessageW(chat,CHAT_PART,generation,(LPARAM)L"这是第二句。最后一段");
     if (!voice_task || !speech_task) { stop_generation(); return 44; }
     SendMessageW(chat,WM_LBUTTONUP,0,MAKELPARAM(743,534));
@@ -1304,7 +1513,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE prev,PWSTR args,int show)
     BOOL search_test = !wcscmp(args,L"--search-test") ||
         !wcscmp(args,L"--search-test-deepseek") || !wcscmp(args,L"--search-test-glm");
     BOOL online_test = search_test || !wcscmp(args,L"--online-test");
-    BOOL test_mode = stream_voice_test || online_test || !wcscmp(args,L"--ui-test");
+    BOOL local_voice_test=!wcscmp(args,L"--local-voice-test");
+    BOOL test_mode = local_voice_test || stream_voice_test || online_test || !wcscmp(args,L"--ui-test");
     HWND existing = test_mode ? NULL : FindWindowW(CHAT_CLASS,NULL);
     if (existing) {
         ShowWindow(FindWindowW(PET_CLASS,NULL),SW_HIDE);
@@ -1328,8 +1538,24 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE prev,PWSTR args,int show)
         swprintf_s(model_name,_countof(model_name),L"%hs",Ai_Model(provider));
     }
     view.autoplay=!test_mode;
+    speech_local_only=Voice_LocalOnly();
     reset_view();
     to_chat();
+    if (local_voice_test) {
+        int result=check_local_voice();
+        const wchar_t *hint=view.voice_hint;
+        if (result && *hint) {
+            HANDLE output=GetStdHandle(STD_ERROR_HANDLE);
+            char *message=encode_utf8(hint);
+            if (message && output && output!=INVALID_HANDLE_VALUE) {
+                DWORD written;
+                WriteFile(output,message,(DWORD)strlen(message),&written,NULL);
+            }
+            free(message);
+        }
+        stop_voice();
+        return result;
+    }
     if (stream_voice_test) return check_stream_voice();
     if (test_mode) return check_ui(online_test,search_test);
     MSG msg;

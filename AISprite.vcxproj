@@ -42,13 +42,14 @@
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(EasyXDir)\lib\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>EasyXw.lib;winhttp.lib;winmm.lib;msimg32.lib;imm32.lib;comctl32.lib;shell32.lib;ole32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>EasyXw.lib;sapi.lib;winhttp.lib;winmm.lib;msimg32.lib;imm32.lib;comctl32.lib;shell32.lib;ole32.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="app\main.c" />
     <ClCompile Include="app\chat.c" />
     <ClCompile Include="app\voice.c" />
+    <ClCompile Include="app\voice_sapi.c" />
     <ClCompile Include="app\speech_stream.c" />
     <ClCompile Include="app\ai\deepseek_client.c" />
     <ClCompile Include="app\ai\ai_config.c" />
